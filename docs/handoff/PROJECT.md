@@ -103,8 +103,8 @@ Every Survey feature assigned to a milestone (0 unassigned):
 |---|------|-------|-------------|--------|
 | M1 | Architecture Docs & Monorepo Foundation | F1–F6 (`docs/architecture/*`, root configs, `@erp/shared`, `@erp/database`) | none | DONE (sub_orch_m1) |
 | M2 | `apps/api` Platform Core | F7–F15 (NestJS 11 bootstrap, common, all 9 `modules/core/*`, domain/vertical stubs) | M1 | DONE (sub_orch_m2_gen2) |
-| M3 | `apps/api` Master Data, Inventory & Accounting | F16–F18 (`master-data`, `inventory`, `accounting` + ledger unit tests) | M2 | IN_PROGRESS (sub_orch_m3_gen2) |
-| M4 | `apps/api` Commercial, Treasury & Verticals | F19–F22 (`sales`, `purchasing`, `treasury`, `modules/verticals/*`) | M3 | PLANNED |
+| M3 | `apps/api` Master Data, Inventory & Accounting | F16–F18 (`master-data`, `inventory`, `accounting` + ledger unit tests + M3 Challenger fixes) | M2 | DONE (sub_orch_m3) |
+| M4 | `apps/api` Commercial, Treasury & Verticals | F19–F22 (`sales`, `purchasing`, `treasury`, `modules/verticals/*`) | M3 | DONE (M4.1–M4.4 Gate PASS) |
 | M5 | `apps/web` Shell, RTL & ERP UI Kit | F23–F24 (Next.js 15 `/en`+`/ar` RTL, logical CSS, local fonts, 7 UI Kit components) | M1 | DONE (sub_orch_m5_gen2) |
 | M6 | `apps/web` Feature Pages | F25 (All ERP pages across Dashboard, Org, Master, Inventory, Sales+Print, Purchasing, Treasury, Accounting, Admin) | M4, M5 | PLANNED |
 | E2E | E2E Testing Track (Parallel) | F26 (`TEST_INFRA.md`, `tests/e2e/**` Tiers 1–4, `TEST_READY.md`) | M1 (runs parallel to M2–M6) | DONE (e2e_orch) |
