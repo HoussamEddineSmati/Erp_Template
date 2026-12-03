@@ -886,6 +886,7 @@ function createTreasuryHarness(opts?: {
   } as unknown as OrgService;
 
   const sequenceService = {
+    ensureSequence: vi.fn(async () => undefined),
     nextValue: vi.fn(
       async (
         _tx: unknown,
@@ -1100,6 +1101,48 @@ function createTreasuryHarness(opts?: {
 }
 
 describe('M4.3 TreasuryModule (F21)', () => {
+  it('provisions the (branch, PAY, fiscalYear) sequence via ensureSequence before nextValue, using the paymentDate year', async () => {
+    const h = createTreasuryHarness();
+    const inv = h.seedSalesInvoice({ grandTotal: '1150.0000' });
+
+    const created = await h.treasuryService.createPayment(h.ctxs.accountantCtx, {
+      paymentType: 'RECEIPT',
+      partnerId: h.ids.custId,
+      bankCashAccountId: h.ids.bankRydId,
+      paymentDate: '2027-02-10',
+      paymentMethod: 'BANK_TRANSFER',
+      amount: '1150.0000',
+      customData: {},
+      allocations: [
+        {
+          targetType: 'SALES_INVOICE',
+          targetId: inv.id as string,
+          allocatedAmount: '1150.0000',
+        },
+      ],
+    });
+    expect(created.status).toBe('DRAFT');
+
+    const ensure = vi.mocked(h.sequenceService.ensureSequence);
+    const next = vi.mocked(h.sequenceService.nextValue);
+    expect(ensure).toHaveBeenCalledTimes(1);
+    expect(ensure).toHaveBeenCalledWith(
+      expect.anything(),
+      {
+        companyId: h.ids.companyId,
+        branchId: h.ids.branchRydId,
+        docType: 'PAY',
+        fiscalYear: 2027,
+        prefix: 'PAY',
+        padding: 5,
+      },
+    );
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(ensure.mock.invocationCallOrder[0]).toBeLessThan(
+      next.mock.invocationCallOrder[0] as number,
+    );
+  });
+
   it('1. Bank/Cash accounts: creates valid account, rejects group/requiresPartner/non-ASSET/duplicate code, and enforces branch isolation', async () => {
     const h = createTreasuryHarness();
 

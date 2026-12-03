@@ -973,6 +973,16 @@ export class PurchasingService {
       );
 
       const seqDocType = SEQ_DOC_TYPE_MAP[dto.docType];
+      // Drafts may be dated in any fiscal year (period enforcement happens on post), so
+      // provision the (branch, docType, fiscalYear) counter idempotently before allocating.
+      await this.sequenceService.ensureSequence(tx, {
+        companyId: ctx.companyId,
+        branchId,
+        docType: seqDocType,
+        fiscalYear: Number(dto.docDate.slice(0, 4)),
+        prefix: seqDocType,
+        padding: 5,
+      });
       const { formattedNumber } = await this.sequenceService.nextValue(tx, {
         companyId: ctx.companyId,
         branchId,

@@ -891,6 +891,7 @@ function createPurchasingHarness(opts?: {
   } as unknown as OrgService;
 
   const sequenceService = {
+    ensureSequence: vi.fn(async () => undefined),
     nextValue: vi.fn(
       async (
         _tx: unknown,
@@ -1171,6 +1172,7 @@ function createPurchasingHarness(opts?: {
 
   return {
     purchasingService,
+    sequenceService,
     stockLedgerService,
     runStockIssue,
     adminCtx,
@@ -1218,6 +1220,47 @@ function createPurchasingHarness(opts?: {
 }
 
 describe('PurchasingModule (F20)', () => {
+  it('provisions the (branch, docType, fiscalYear) sequence via ensureSequence before nextValue, using the docDate year', async () => {
+    const h = createPurchasingHarness();
+
+    const draft = await h.purchasingService.createDocument(h.purchasingUserCtx, {
+      docType: 'ORDER',
+      partnerId: h.ids.suppId,
+      docDate: '2027-02-01',
+      dueDate: '2027-02-28',
+      customData: {},
+      lines: [
+        {
+          itemId: h.ids.stockItemId,
+          uomId: h.ids.uomPcsId,
+          qty: '1',
+          unitPrice: '100',
+          discountAmount: '0.0000',
+        },
+      ],
+    });
+    expect(draft.status).toBe('DRAFT');
+
+    const ensure = vi.mocked(h.sequenceService.ensureSequence);
+    const next = vi.mocked(h.sequenceService.nextValue);
+    expect(ensure).toHaveBeenCalledTimes(1);
+    expect(ensure).toHaveBeenCalledWith(
+      expect.anything(),
+      {
+        companyId: h.ids.companyId,
+        branchId: h.ids.branchRydId,
+        docType: 'PO',
+        fiscalYear: 2027,
+        prefix: 'PO',
+        padding: 5,
+      },
+    );
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(ensure.mock.invocationCallOrder[0]).toBeLessThan(
+      next.mock.invocationCallOrder[0] as number,
+    );
+  });
+
   it('exposes @RequireAnyPermission metadata (Forward Note 1) and parses empty/omitted action bodies via ZodValidationPipe', () => {
     const listAnyPerms = Reflect.getMetadata(
       REQUIRED_ANY_PERMISSIONS_KEY,

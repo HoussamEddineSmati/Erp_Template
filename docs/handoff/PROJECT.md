@@ -23,7 +23,7 @@
 
 ## Code Layout
 ```
-f:\Freelance\ERP_Systems\
+Erp_Template/
 ├── docs/architecture/
 │   ├── 01-system-overview.md
 │   ├── 02-platform-engines.md
@@ -44,7 +44,7 @@ f:\Freelance\ERP_Systems\
 │   │       ├── common/{db,filters,guards,interceptors,context}/*
 │   │       └── modules/
 │   │           ├── core/{iam,org,sequences,workflow,audit,custom-fields,attachments,notifications,printing}/*
-│   │           ├── domains/{ledger-domains.module.ts,commercial-domains.module.ts,master-data,inventory,accounting,sales,purchasing,treasury}/*
+│   │           ├── domains/{ledger-domains.module.ts,commercial-domains.module.ts,master-data,inventory,accounting,sales,purchasing,treasury,dashboard}/*
 │   │           └── verticals/{verticals.module.ts,README.md,sample-vertical/*}
 │   └── web/                    # @erp/web (Next.js 15 App Router)
 │       └── src/
@@ -87,14 +87,14 @@ Every Survey feature assigned to a milestone (0 unassigned):
 | F15 | `modules/core/printing` | Bilingual EN/AR LTR/RTL HTML/CSS print template renderer with embedded TLV Base64 QR | M2 | Survey 2 |
 | F16 | `modules/domains/master-data` | Unified Partners (Customer/Supplier/Both), Items, Categories, UoM Conversions, Price Lists | M3 | Survey 2 |
 | F17 | `modules/domains/inventory` | `StockLedgerService` (`FOR UPDATE` balance locks, negative-stock rejection, Moving Weighted Average, append-only ledger + contra-reversals), Warehouses, Balances, Adjustments/Transfers | M3 | Survey 2 |
-| F18 | `modules/domains/accounting` | `PostingEngineService` (open fiscal period, leaf accounts, AR/AP partner requirement, `SUM(debit)===SUM(credit)`, multi-currency, contra-reversals `REVERSED`), CoA, Journals, Trial Balance, General Ledger | M3 | Survey 2 |
+| F18 | `modules/domains/accounting` | `PostingEngineService` (open fiscal period, leaf accounts, AR/AP partner requirement, `SUM(debit)===SUM(credit)`, multi-currency, contra-reversals `REVERSED`), CoA, Journals (`/accounting/journals`), Trial Balance, General Ledger | M3 | Survey 2 |
 | F19 | `modules/domains/sales` (O2C) | Quotations, Sales Orders, Delivery Notes (Stock OUT), Sales Invoices (Accounting post + TLV QR + Print + Reversal) | M4 | Survey 2 |
 | F20 | `modules/domains/purchasing` (P2P) | Purchase Orders, Goods Receipts (Stock IN + MWA update), Supplier Bills (Accounting post + Reversal) | M4 | Survey 2 |
-| F21 | `modules/domains/treasury` | Bank/Cash Accounts, Payment Entries (Receive/Pay), Payment Allocations against Invoices/Bills + Accounting post/reversal | M4 | Survey 2 |
+| F21 | `modules/domains/treasury` | Bank/Cash Accounts, Payment Entries (`RECEIPT`/`PAYMENT`), Payment Allocations against `SALES_INVOICE`/`SUPPLIER_BILL` targets + Accounting post/reversal | M4 | Survey 2 |
 | F22 | `modules/verticals` (60/40 Extension Slot) | Extension slot module, `README.md` vertical blueprint, sample vertical demonstrating `WorkflowService`, `SequenceService`, `StockLedgerService`, `PostingEngineService`, `custom_data` | M4 | Survey 2 |
 | F23 | `apps/web` Shell, RTL & Compliance | Next.js 15 App Router `/en` (`dir="ltr"`) & `/ar` (`dir="rtl"`), logical Tailwind CSS (`ms-*`/`me-*`/`ps-*`/`pe-*`/`text-start`/`text-end`), local/system fonts (NO `next/font/google`), `NEXT_TELEMETRY_DISABLED=1`, API/Auth client | M5 | Survey 2 |
 | F24 | `apps/web` Reusable ERP UI Kit | `ErpShell`, `ErpDataTable`, `DocumentPageShell`, `EditableLinesGrid`, `CustomFieldsSection`, `AuditTimelineDrawer`, `InvoicePrintTemplate` (print-to-PDF + TLV QR) | M5 | Survey 2 |
-| F25 | `apps/web` Feature Pages | Login, Dashboard, Org, Master Data, Inventory, Sales Invoices (+ Print QR), Purchasing, Treasury, Accounting (CoA, Journals, Trial Balance, GL), Platform Admin | M6 | Survey 2 |
+| F25 | `apps/web` Feature Pages | Login, Dashboard (`GET /api/v1/dashboard/summary`), Org, Master Data, Inventory, Sales (+ Print QR), Purchasing, Treasury, Accounting (CoA, Journal Entries at `/accounting/journal-entries`, Trial Balance, GL), Platform Admin — 63 pages | M6 | Survey 2 |
 | F26 | E2E Testing Suite (Tiers 1-4) & Verification | Opaque-box 4-tier test suite (`TEST_INFRA.md` -> `TEST_READY.md`) + `Vitest` ledger/engine invariants + RTL/compliance verification | E2E Track | Survey 2 |
 | F27 | Final E2E Pass & Tier 5 Hardening | 100% pass of Tiers 1-4, conditional Docker `drizzle-kit push` + seed check, Tier 5 white-box adversarial hardening & whole-project integrity audit | M7 (Final) | Survey 2 |
 
@@ -106,9 +106,11 @@ Every Survey feature assigned to a milestone (0 unassigned):
 | M3 | `apps/api` Master Data, Inventory & Accounting | F16–F18 (`master-data`, `inventory`, `accounting` + ledger unit tests + M3 Challenger fixes) | M2 | DONE (sub_orch_m3) |
 | M4 | `apps/api` Commercial, Treasury & Verticals | F19–F22 (`sales`, `purchasing`, `treasury`, `modules/verticals/*`) | M3 | DONE (M4.1–M4.4 Gate PASS) |
 | M5 | `apps/web` Shell, RTL & ERP UI Kit | F23–F24 (Next.js 15 `/en`+`/ar` RTL, logical CSS, local fonts, 7 UI Kit components) | M1 | DONE (sub_orch_m5_gen2) |
-| M6 | `apps/web` Feature Pages | F25 (All ERP pages across Dashboard, Org, Master, Inventory, Sales+Print, Purchasing, Treasury, Accounting, Admin) | M4, M5 | PLANNED |
+| M6 | `apps/web` Feature Pages | F25 (All ERP pages across Dashboard, Org, Master, Inventory, Sales+Print, Purchasing, Treasury, Accounting, Admin) | M4, M5 | DONE (commit `830463b`) |
 | E2E | E2E Testing Track (Parallel) | F26 (`TEST_INFRA.md`, `tests/e2e/**` Tiers 1–4, `TEST_READY.md`) | M1 (runs parallel to M2–M6) | DONE (e2e_orch) |
-| M7 | Final Milestone (E2E Tiers 1–4 + Tier 5) | F27 (100% E2E pass, build/typecheck, compliance, conditional Docker DB push/seed, Tier 5 adversarial hardening, whole-project audit) | M6, E2E (`TEST_READY.md`) | PLANNED |
+| M7 | Final Milestone (E2E Tiers 1–4 + Tier 5) | F27 (100% E2E pass, build/typecheck, compliance, conditional Docker DB push/seed, Tier 5 adversarial hardening, whole-project audit) | M6, E2E (`TEST_READY.md`) | IN PROGRESS — live DB + full E2E ✅ (345/345); Tier 5 hardening remaining |
+
+**M7 part 1 (2026-12-04, done):** Docker PostgreSQL 16 + Redis 7, `db:push --force` (NOT `db:migrate`; the `0001` migration is only the partial unique index `uq_stock_ledger_reversal_of_entry`, which is declared in `inventory.schema.ts:133` so `push` creates it — never mix `push` and `migrate` on one DB), idempotent `db:seed` (3 runs verified: users 3, companies 1, branches 2, roles 7, permissions 84 = 80 core + 4 vertical, sequences 28, accounts 28, items 3, partners 3), `pnpm build` 4/4, live `@erp/api` (`:4000`) + `@erp/web` (`:3000`) and `ERP_REQUIRE_FULL_APP=1` E2E: **73/73 files, 345/345 tests, 0 skipped, 0 failed** (on a FRESH database). Unit baselines: shared 25, api 143 (19 files), web 81 (7 files), typecheck 0. Fixes made in M7: seed now includes the 4 `verticals:job_order:*` permissions (ADMIN gets them via `*:*:*`); `seedDatabase()` is callable without args (opens/closes its own pool from `DATABASE_URL`); purchasing, sales and treasury-payment document creation call `SequenceService.ensureSequence` for the docDate/paymentDate year before `nextValue`; vertical permission IDs use their own seed UUID group (`10000024`) and role mappings use DB-read permission IDs. **Remaining in M7:** Tier 5 white-box adversarial hardening + whole-project integrity audit (plus the open follow-ups listed in `HANDOFF.md` §3).
 
 ## Interface Contracts
 

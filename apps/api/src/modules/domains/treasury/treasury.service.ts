@@ -1254,6 +1254,16 @@ export class TreasuryService {
         allocations: dto.allocations ?? [],
       });
 
+      // Drafts may be dated in any fiscal year (period enforcement happens on post), so
+      // provision the (branch, docType, fiscalYear) counter idempotently before allocating.
+      await this.sequenceService.ensureSequence(tx, {
+        companyId: ctx.companyId,
+        branchId,
+        docType: 'PAY',
+        fiscalYear: Number(dto.paymentDate.slice(0, 4)),
+        prefix: 'PAY',
+        padding: 5,
+      });
       const { formattedNumber } = await this.sequenceService.nextValue(tx, {
         companyId: ctx.companyId,
         branchId,

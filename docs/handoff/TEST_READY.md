@@ -67,5 +67,56 @@
 
 ## Integration Notes for M7 (Final Milestone)
 1. **Live Services Required**: Under `ERP_REQUIRE_FULL_APP=1`, tests expect PostgreSQL (`DATABASE_URL`), NestJS API (`ERP_API_URL`, default `http://127.0.0.1:4000`), and Next.js Web (`ERP_WEB_URL`, default `http://127.0.0.1:3000`) to be running and seeded.
-2. **RBAC Seed Alignment Note**: `packages/database/src/seed.ts:330-339` grants `FINANCE_MANAGER` `purchasing:bill:*` rather than `purchasing:order:approve` (`f20-purchasing-p2p.test.ts`, `s01`, `s14`). When M4 `PurchasingController` lands, ensure PO approval aligns with seeded roles or adjust M7 test/controller contract during M7 Phase 1.
-3. **M3/M4/M6 Endpoint & Page Alignment**: M3 (`master-data`, `inventory`, `accounting`), M4 (`sales`, `purchasing`, `treasury`, `sample-vertical`), and M6 (`apps/web` feature pages) were not yet built when this opaque-box suite was authored; verify exact REST paths and page routes during M7 Phase 1.
+2. **RBAC Seed Alignment Note (resolved in M4)**: the seed grants `FINANCE_MANAGER` `purchasing:order:read` and `purchasing:order:approve` in addition to `purchasing:bill:*`, aligned with the `PURCHASE_ORDER` approval workflow (`f20-purchasing-p2p.test.ts`, `s01`, `s14` pass live). The M7 seed also includes the 4 `verticals:job_order:*` permissions (84 permissions total).
+3. **M3/M4/M6 Endpoint & Page Alignment**: M3 (`master-data`, `inventory`, `accounting`), M4 (`sales`, `purchasing`, `treasury`, `sample-vertical`), and M6 (`apps/web` feature pages) are all built and merged; the opaque-box suite was authored before them and was reconciled against the real routes/pages in M7 part 1 (live run: 73/73 files, 345/345 tests, 0 skipped, 0 failed).
+
+## M7 Live Run (verified 2026-12-04: 345/345, 0 skipped)
+
+The full live suite MUST run on a **fresh database**. A second run on a used DB fails 2 tests (test-owned fragility, see "Known test fragility" below).
+
+```powershell
+# 1. Fresh DB (drops all data): remove container + volume, then bring services up
+docker compose down
+docker rm -f erp_postgres 2>$null
+docker volume rm erp_template_erp_pg_data 2>$null
+docker compose up -d                                   # postgres:16 + redis:7
+
+# 2. Schema + seed. Use push, NOT db:migrate (0001 is the partial unique index
+#    uq_stock_ledger_reversal_of_entry, already declared in inventory.schema.ts:133, so push creates it).
+#    Never mix push and migrate on one database.
+pnpm --filter @erp/database db:push --force
+pnpm --filter @erp/database db:seed                    # idempotent (users 3, companies 1, branches 2, roles 7, permissions 84, sequences 28, accounts 28, items 3, partners 3)
+
+# 3. Build and start the apps (separate terminals)
+$env:NEXT_TELEMETRY_DISABLED="1"
+pnpm build
+pnpm --filter @erp/api start                           # http://127.0.0.1:4000  (health: /api/v1/health)
+pnpm --filter @erp/web start                           # http://127.0.0.1:3000  (e.g. /en/login)
+
+# 4. Strict full-app gate
+$env:ERP_REQUIRE_FULL_APP="1"; pnpm exec vitest run --config tests/e2e/vitest.config.ts
+```
+
+`ERP_API_URL`, `ERP_WEB_URL` and the admin credentials (`admin@erp.local`, password per the seed) default correctly; no extra env is needed when the stack uses default ports.
+
+### Port conflict (native PostgreSQL 5432 / Redis 6379 on the host)
+If a native PostgreSQL (5432) or Redis (6379) is running, the docker port collides and the API/seed fail with `28P01 auth_failed` (the host service answers instead of the container). Workaround used on the verification machine: a compose override file (untracked, e.g. `docker-compose.override.yml`) mapping postgres to `5433`, plus an exported `DATABASE_URL` (env vars override `.env` for the API, the seed and the e2e run):
+
+```yaml
+# docker-compose.override.yml
+services:
+  postgres:   # use the service name from docker-compose.yml
+    ports: !override
+      - "5433:5432"
+```
+
+```powershell
+$env:DATABASE_URL="postgresql://erp:erp_dev_password@127.0.0.1:5433/erp_db"
+```
+
+Set `DATABASE_URL` in the same shell before `db:push`, `db:seed`, starting `@erp/api` and running vitest. Suggested follow-up: make the host port configurable in `docker-compose.yml` (`${POSTGRES_PORT:-5432}:5432`).
+
+### Known test fragility (open follow-ups; only affects re-runs on a used DB)
+- `tests/e2e/tier1-domains/f18-accounting.test.ts:125` posts a fixed EUR/SAR exchange-rate date `2026-11-15`; on a rerun the API returns `409`.
+- `tests/e2e/tier4-scenarios/s11*` computes `testYear = max(2030, maxFY + 1)`; other tests create random far-future fiscal years, so on a used DB the year drifts past the API's `2100` `fiscalYear` cap.
+Both are fixed by running on a fresh DB; the proper fix is to make the tests self-isolating (unique rate date / bounded year).

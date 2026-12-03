@@ -1,4 +1,6 @@
 import bcrypt from 'bcryptjs';
+import { inArray } from 'drizzle-orm';
+import type { Pool } from 'pg';
 import { ALL_CORE_PERMISSIONS, hasPermission } from '@erp/shared/permissions';
 import { createDb, createPool, type ErpDatabase, withTransaction } from './client';
 import {
@@ -50,7 +52,84 @@ const MONTH_NAMES: ReadonlyArray<{ en: string; ar: string; days: number }> = [
   { en: 'December 2026', ar: 'ديسمبر 2026', days: 31 },
 ];
 
-export async function seedDatabase(db: ErpDatabase): Promise<void> {
+// ---------------------------------------------------------------------------
+// Sample-vertical permissions (60/40 extension demo).
+// Remove together with `apps/api/src/modules/verticals/sample-vertical`.
+// Codes are string literals on purpose: the database package must not import apps/api.
+// They use their own deterministic UUID group so they can never collide with the core
+// catalog IDs (group 10000008), no matter how many core permissions are added later.
+// ---------------------------------------------------------------------------
+const SAMPLE_VERTICAL_PERMISSIONS = [
+  'verticals:job_order:read',
+  'verticals:job_order:create',
+  'verticals:job_order:complete',
+  'verticals:job_order:reverse',
+] as const;
+
+const CORE_PERMISSION_ID_GROUP = '10000008';
+const SAMPLE_VERTICAL_PERMISSION_ID_GROUP = '10000024';
+
+export interface PermissionSeedRow {
+  id: string;
+  code: string;
+  module: string;
+  resource: string;
+  action: string;
+  descriptionEn: string;
+  descriptionAr: string;
+}
+
+function toPermissionRow(code: string, id: string): PermissionSeedRow {
+  const [mod = 'core', res = 'resource', act = 'read'] = code.split(':');
+  return {
+    id,
+    code,
+    module: mod,
+    resource: res,
+    action: act,
+    descriptionEn: `${mod} ${res} (${act})`,
+    descriptionAr: `صلاحية ${mod} - ${res} (${act})`,
+  };
+}
+
+/** Core permission catalog rows (deterministic IDs in group 10000008). */
+export function buildCorePermissionRows(): PermissionSeedRow[] {
+  return ALL_CORE_PERMISSIONS.map((code, idx) =>
+    toPermissionRow(code, seedUuid(CORE_PERMISSION_ID_GROUP, idx + 1)),
+  );
+}
+
+/** Sample-vertical permission rows (own ID group 10000024). */
+export function buildSampleVerticalPermissionRows(): PermissionSeedRow[] {
+  return SAMPLE_VERTICAL_PERMISSIONS.map((code, idx) =>
+    toPermissionRow(code, seedUuid(SAMPLE_VERTICAL_PERMISSION_ID_GROUP, idx + 1)),
+  );
+}
+
+export async function seedDatabase(providedDb?: ErpDatabase): Promise<void> {
+  // Allow zero-arg invocation (e.g. from E2E harness): own the pool when no db is injected.
+  let ownedPool: Pool | null = null;
+  try {
+    let db = providedDb;
+    if (!db) {
+      ownedPool = createPool(resolveDatabaseUrl());
+      db = createDb(ownedPool);
+    }
+    await runSeed(db);
+  } finally {
+    if (ownedPool) {
+      await ownedPool.end();
+    }
+  }
+}
+
+function resolveDatabaseUrl(): string {
+  return (
+    process.env.DATABASE_URL ?? 'postgresql://erp:erp_dev_password@localhost:5432/erp_db'
+  );
+}
+
+async function runSeed(db: ErpDatabase): Promise<void> {
   const passwordHash = bcrypt.hashSync('ErpAdmin@2026', 10);
 
   const companyId = seedUuid('10000001', 1);
@@ -286,19 +365,31 @@ export async function seedDatabase(db: ErpDatabase): Promise<void> {
       .onConflictDoNothing();
 
     // 7. Permissions Catalog
-    const permissionRows = ALL_CORE_PERMISSIONS.map((code, idx) => {
-      const [mod = 'core', res = 'resource', act = 'read'] = code.split(':');
-      return {
-        id: seedUuid('10000008', idx + 1),
-        code,
-        module: mod,
-        resource: res,
-        action: act,
-        descriptionEn: `${mod} ${res} (${act})`,
-        descriptionAr: `صلاحية ${mod} - ${res} (${act})`,
-      };
-    });
-    await tx.insert(permissions).values(permissionRows).onConflictDoNothing();
+    const corePermissionRows = buildCorePermissionRows();
+    await tx.insert(permissions).values(corePermissionRows).onConflictDoNothing();
+
+    // 7b. Sample-vertical permissions (remove together with modules/verticals/sample-vertical)
+    const sampleVerticalPermissionRows = buildSampleVerticalPermissionRows();
+    await tx.insert(permissions).values(sampleVerticalPermissionRows).onConflictDoNothing();
+
+    // Re-read the persisted IDs: role mappings must reference what is actually in the DB,
+    // not the in-memory IDs (onConflictDoNothing would silently keep pre-existing rows).
+    const seededPermissionCodes = [
+      ...corePermissionRows,
+      ...sampleVerticalPermissionRows,
+    ].map((row) => row.code);
+    const persistedPermissions = await tx
+      .select({ id: permissions.id, code: permissions.code })
+      .from(permissions)
+      .where(inArray(permissions.code, seededPermissionCodes));
+    const missingPermissionCodes = seededPermissionCodes.filter(
+      (code) => !persistedPermissions.some((p) => p.code === code),
+    );
+    if (missingPermissionCodes.length > 0) {
+      throw new Error(
+        `Seed: permissions missing after insert: ${missingPermissionCodes.join(', ')}`,
+      );
+    }
 
     // 8. Roles (with DataScope)
     const roleIds = {
@@ -394,7 +485,7 @@ export async function seedDatabase(db: ErpDatabase): Promise<void> {
     for (const [roleKey, patterns] of Object.entries(rolePatterns) as Array<
       [keyof typeof roleIds, readonly string[]]
     >) {
-      for (const perm of permissionRows) {
+      for (const perm of persistedPermissions) {
         if (hasPermission(patterns, perm.code)) {
           rpRows.push({
             roleId: roleIds[roleKey],
@@ -897,9 +988,7 @@ export async function seedDatabase(db: ErpDatabase): Promise<void> {
 }
 
 async function main(): Promise<void> {
-  const databaseUrl =
-    process.env.DATABASE_URL ??
-    'postgresql://erp:erp_dev_password@localhost:5432/erp_db';
+  const databaseUrl = resolveDatabaseUrl();
   const pool = createPool(databaseUrl);
   const db = createDb(pool);
 
