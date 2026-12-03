@@ -329,8 +329,12 @@ export async function fetchMe(locale?: Locale): Promise<ErpUserProfile> {
 export async function switchActiveBranch(branchId: string): Promise<ErpSession | null> {
   try {
     await apiPost('/auth/switch-branch', { branchId });
-  } catch {
-    // Allow header-scoped switching even if backend relies on X-Branch-Id directly
+  } catch (err) {
+    // Every API error (incl. 404 = branch not found, 400/403) must surface; only a
+    // network failure (fetch TypeError) falls back to header-scoped switching.
+    if (!(err instanceof TypeError)) {
+      throw err;
+    }
   }
   return updateSessionScope({ branchId });
 }

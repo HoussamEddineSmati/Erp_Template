@@ -4,6 +4,8 @@ import type { Locale } from './i18n';
 export const SESSION_STORAGE_KEY = 'erp.session.v1';
 export const LOCALE_COOKIE_NAME = 'erp_locale';
 export const BRANCH_COOKIE_NAME = 'erp_branch_id';
+/** Dispatched on window whenever the session is cleared (logout / failed refresh). */
+export const SESSION_CLEARED_EVENT = 'erp:session-cleared';
 
 export interface ErpUserProfile {
   id: string;
@@ -127,6 +129,7 @@ export function clearSession(): void {
   }
   window.localStorage.removeItem(SESSION_STORAGE_KEY);
   clearCookie(BRANCH_COOKIE_NAME);
+  window.dispatchEvent(new Event(SESSION_CLEARED_EVENT));
 }
 
 export function hasClientPermission(
