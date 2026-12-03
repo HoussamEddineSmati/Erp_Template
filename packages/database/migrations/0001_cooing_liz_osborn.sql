@@ -1,0 +1,1 @@
+CREATE UNIQUE INDEX "uq_stock_ledger_reversal_of_entry" ON "stock_ledger_entries" USING btree ("reversal_of_entry_id") WHERE "stock_ledger_entries"."reversal_of_entry_id" IS NOT NULL;

@@ -1,0 +1,35 @@
+{
+  "name": "@erp/web",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "cross-env NEXT_TELEMETRY_DISABLED=1 next dev -p 3000",
+    "build": "cross-env NEXT_TELEMETRY_DISABLED=1 next build",
+    "start": "cross-env NEXT_TELEMETRY_DISABLED=1 next start -p 3000",
+    "typecheck": "cross-env NEXT_TELEMETRY_DISABLED=1 tsc --noEmit",
+    "test": "cross-env NEXT_TELEMETRY_DISABLED=1 vitest run",
+    "clean": "node -e \"require('fs').rmSync('.next',{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "@erp/shared": "workspace:*",
+    "decimal.js": "^10.6.0",
+    "lucide-react": "^1.84.0",
+    "next": "^15.5.29",
+    "qrcode": "^1.5.4",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "autoprefixer": "^10.7.0",
+    "cross-env": "^7.0.3",
+    "postcss": "^8.5.0",
+    "tailwindcss": "^3.4.19",
+    "typescript": "~5.9.3",
+    "vitest": "^5.1.2"
+  }
+}

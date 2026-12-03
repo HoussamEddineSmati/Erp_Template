@@ -1,0 +1,37 @@
+{
+  "name": "erp-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@11.7.0",
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "scripts": {
+    "dev": "cross-env NEXT_TELEMETRY_DISABLED=1 turbo run dev",
+    "build": "cross-env NEXT_TELEMETRY_DISABLED=1 turbo run build",
+    "typecheck": "cross-env NEXT_TELEMETRY_DISABLED=1 turbo run typecheck",
+    "test": "cross-env NEXT_TELEMETRY_DISABLED=1 turbo run test",
+    "test:e2e": "cross-env NEXT_TELEMETRY_DISABLED=1 vitest run --config tests/e2e/vitest.config.ts",
+    "db:generate": "pnpm --filter @erp/database db:generate",
+    "db:push": "pnpm --filter @erp/database db:push",
+    "db:migrate": "pnpm --filter @erp/database db:migrate",
+    "db:seed": "pnpm --filter @erp/database db:seed",
+    "clean": "turbo run clean"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "cross-env": "^7.0.3",
+    "tsx": "^4.23.15",
+    "turbo": "^2.11.13",
+    "typescript": "~5.9.3",
+    "vitest": "^5.1.2"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "@swc/core",
+      "sharp"
+    ]
+  }
+}

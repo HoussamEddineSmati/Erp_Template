@@ -1,0 +1,12 @@
+packages:
+  - 'packages/*'
+  - 'apps/*'
+
+allowBuilds:
+  esbuild: true
+  '@swc/core': true
+  sharp: true
+  '@scarf/scarf': false
+
+minimumReleaseAgeExclude:
+  - lucide-react@1.84.0
