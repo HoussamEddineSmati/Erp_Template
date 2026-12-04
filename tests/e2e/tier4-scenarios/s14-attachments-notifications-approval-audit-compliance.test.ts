@@ -62,7 +62,7 @@ describe('Tier 4 Scenario S14: Attachments (Local/S3-MinIO) + Notifications + Ap
       it('uploads SHA-256 contract to high-value PO, dispatches & reads bilingual notification, approves PO, enforces read-only audit API, and verifies PG rows', async () => {
         const adminClient = new ErpApiClient();
         assertStatus(
-          await adminClient.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+          await adminClient.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
           [200, 201],
           'Admin login',
         );
@@ -136,7 +136,7 @@ describe('Tier 4 Scenario S14: Attachments (Local/S3-MinIO) + Notifications + Ap
 
         const finClient = new ErpApiClient();
         assertStatus(
-          await finClient.login('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
+          await finClient.loginCached('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
           [200, 201],
           'finance@erp.local login',
         );

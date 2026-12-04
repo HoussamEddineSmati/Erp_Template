@@ -172,7 +172,7 @@ export class OrgController {
     @Query(new ZodValidationPipe(fiscalPeriodResolveQuerySchema))
     query: { date: string },
   ) {
-    const data = await this.orgService.requireOpenFiscalPeriod(
+    const data = await this.orgService.resolveOpenFiscalPeriod(
       this.db,
       ctx.companyId,
       query.date,

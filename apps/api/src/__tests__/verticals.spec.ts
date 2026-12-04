@@ -1281,6 +1281,53 @@ describe('F22 — Verticals (60/40 Extension Slot) & SampleVerticalService', () 
     ).rejects.toThrow(ConflictException);
   });
 
+  it('M3: completing and reversing a job order with parts use ONE lock order: balances pre-locked -> counters -> journal (postEntry / reverseEntry) last', async () => {
+    const h = createVerticalsHarness({
+      initialPartQty: '5.000000',
+      initialPartAvgCost: '100.0000',
+    });
+    await h.service.onModuleInit();
+    const spies = [
+      vi.spyOn(StockLedgerService.prototype, 'preLockBalances'),
+      vi.spyOn(StockLedgerService.prototype, 'reverseVoucher'),
+      vi.spyOn(PostingEngineService.prototype, 'postEntry'),
+      vi.spyOn(PostingEngineService.prototype, 'reverseEntry'),
+    ];
+    const timeline = (...picks: Array<[string, (typeof spies)[number]]>) =>
+      picks
+        .flatMap(([label, spy]) => spy.mock.invocationCallOrder.map((n) => ({ n, label })))
+        .sort((a, b) => a.n - b.n)
+        .map((e) => e.label);
+    try {
+      const job = await h.service.createJobOrder(h.adminCtx, {
+        partnerId: h.custId,
+        warehouseId: h.whRydId,
+        titleEn: 'Lock order',
+        titleAr: 'ترتيب الأقفال',
+        scheduledDate: '2026-11-18',
+        laborFee: '300.0000',
+        customData: {},
+        parts: [{ itemId: h.itemSparePartId, uomId: h.uomPcsId, qty: '2.000000' }],
+      });
+      await h.service.completeJobOrder(h.adminCtx, job.id, { completionDate: '2026-11-18' });
+      expect(timeline(['preLockBalances', spies[0]!], ['postEntry', spies[2]!])).toEqual([
+        'preLockBalances',
+        'postEntry',
+      ]);
+      spies.forEach((s) => s.mockClear());
+      await h.service.reverseJobOrder(h.adminCtx, job.id, { reason: 'undo' });
+      expect(
+        timeline(
+          ['reverseVoucher', spies[1]!],
+          ['preLockBalances', spies[0]!],
+          ['reverseEntry', spies[3]!],
+        ),
+      ).toEqual(['reverseVoucher', 'preLockBalances', 'reverseEntry']);
+    } finally {
+      spies.forEach((s) => s.mockRestore());
+    }
+  });
+
   it('completes a laborFee-only job order without warehouseId and posts balanced AR/Revenue GL', async () => {
     const h = createVerticalsHarness();
     await h.service.onModuleInit();

@@ -20,7 +20,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('rejects unsupported locale parameter with HTTP 400 or safe deterministic fallback without crash', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.post('/printing/preview', {
         locale: 'fr',
@@ -37,7 +37,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('returns HTTP 404 when printing a non-existent document ID', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.get(`/printing/sales-invoices/${crypto.randomUUID()}?locale=en`);
       assertErrorEnvelope(res, [404], 'Non-existent document print');
@@ -45,7 +45,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('HTML-escapes XSS script payloads inside sellerName or partner fields in rendered print HTML', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const xss = '<script>alert("xss")</script>';
       const res = await client.post('/printing/preview', {
@@ -65,7 +65,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects cross-company print access with HTTP 403 or 404', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       client.setScope({ companyId: crypto.randomUUID() });
       const res = await client.get(`/printing/sales-invoices/${crypto.randomUUID()}?locale=en`);

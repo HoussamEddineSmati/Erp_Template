@@ -95,7 +95,7 @@ describe('Tier 3 Pairwise (04): Verticals 60/40 × Custom Fields × Workflow Hoo
     it('validates required and SELECT custom_data definitions during Sales Document creation and persists customData', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );
@@ -156,7 +156,7 @@ describe('Tier 3 Pairwise (04): Verticals 60/40 × Custom Fields × Workflow Hoo
     it('executes sample-vertical job order workflow allocating JOB sequence, issuing stock at MWA, posting balanced GL, and writing audit log', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

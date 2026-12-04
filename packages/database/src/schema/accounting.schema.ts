@@ -194,6 +194,10 @@ export const journalEntries = pgTable(
       t.entryNumber,
     ),
     index('idx_journal_entries_posting_date').on(t.companyId, t.postingDate),
+    // A journal entry can be reversed at most once (R2 m6): one contra per original.
+    uniqueIndex('uq_journal_entries_reversal_of')
+      .on(t.reversalOfEntryId)
+      .where(sql`${t.reversalOfEntryId} IS NOT NULL`),
     index('idx_journal_entries_source').on(
       t.companyId,
       t.sourceDocType,
@@ -212,7 +216,7 @@ export const journalEntryLines = pgTable(
     id: uuid('id').defaultRandom().primaryKey(),
     journalEntryId: uuid('journal_entry_id')
       .notNull()
-      .references(() => journalEntries.id, { onDelete: 'cascade' }),
+      .references(() => journalEntries.id, { onDelete: 'restrict' }),
     lineNo: integer('line_no').notNull(),
     accountId: uuid('account_id')
       .notNull()

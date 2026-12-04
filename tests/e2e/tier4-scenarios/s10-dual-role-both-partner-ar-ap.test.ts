@@ -80,7 +80,7 @@ describe('Tier 4 Scenario S10: Dual-Role BOTH Partner Ledger Across AR (1120) & 
     it('posts Bill (2300), Invoice (3450), Payment (1000), and Receipt (1500) for one BOTH partner keeping AR=1950 and AP=1300 separate', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

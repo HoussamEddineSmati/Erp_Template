@@ -14,7 +14,6 @@ import {
   CORE_PERMISSIONS,
   type CreateAccountDto,
   type CreateExchangeRateDto,
-  type CreateJournalEntryDto,
   type CreateTaxRateDto,
   uuidSchema,
 } from '@erp/shared';
@@ -27,6 +26,7 @@ import { ZodValidationPipe } from '../../../common/pipes/zod-validation.pipe';
 import { AccountingConfigService } from './accounting-config.service';
 import { AccountingReportsService } from './accounting-reports.service';
 import {
+  type CreateManualJournalDto,
   type GeneralLedgerQueryDto,
   type ListAccountsQueryDto,
   type ListExchangeRatesQueryDto,
@@ -36,7 +36,7 @@ import {
   type UpdateAccountDto,
   createAccountSchema,
   createExchangeRateSchema,
-  createJournalEntrySchema,
+  createManualJournalSchema,
   createTaxRateSchema,
   generalLedgerQuerySchema,
   listAccountsQuerySchema,
@@ -199,8 +199,8 @@ export class AccountingController {
   )
   async createJournal(
     @ReqContext() ctx: RequestContextData,
-    @Body(new ZodValidationPipe(createJournalEntrySchema))
-    dto: CreateJournalEntryDto,
+    @Body(new ZodValidationPipe(createManualJournalSchema))
+    dto: CreateManualJournalDto,
   ) {
     const data = await this.postingEngineService.createManualJournal(ctx, dto);
     return { data };

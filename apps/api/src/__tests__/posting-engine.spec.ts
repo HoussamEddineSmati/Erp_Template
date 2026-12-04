@@ -1,5 +1,6 @@
 import {
   ConflictException,
+  ForbiddenException,
   MethodNotAllowedException,
   NotFoundException,
   UnprocessableEntityException,
@@ -24,6 +25,10 @@ import type { OrgService } from '../modules/core/org/org.service';
 import type { SequenceService } from '../modules/core/sequences/sequences.service';
 import { AccountingConfigService } from '../modules/domains/accounting/accounting-config.service';
 import { AccountingController } from '../modules/domains/accounting/accounting.controller';
+import {
+  MAX_JOURNAL_LINES,
+  createManualJournalSchema,
+} from '../modules/domains/accounting/accounting.dto';
 import type { AccountingReportsService } from '../modules/domains/accounting/accounting-reports.service';
 import type { AccountsService } from '../modules/domains/accounting/accounts.service';
 import { PostingEngineService } from '../modules/domains/accounting/posting-engine.service';
@@ -325,8 +330,13 @@ function createPostingHarness(opts?: { fiscalPeriodOpen?: boolean }) {
     }),
   } as unknown as OrgService;
 
+  const sequenceCalls: string[] = [];
   const sequenceService = {
-    nextValue: vi.fn(async () => {
+    ensureSequenceForDate: vi.fn(async (_tx: unknown, input: { docType: string; date: string }) => {
+      sequenceCalls.push(`ensure:${input.docType}:${input.date}`);
+    }),
+    nextValue: vi.fn(async (_tx: unknown, input: { docType: string; date: string }) => {
+      sequenceCalls.push(`next:${input.docType}:${input.date}`);
       seqNum += 1;
       return {
         formattedNumber: `JE-RYD-2026-${String(seqNum).padStart(5, '0')}`,
@@ -361,6 +371,8 @@ function createPostingHarness(opts?: { fiscalPeriodOpen?: boolean }) {
     auditLog,
     validateCustomData,
     sequenceService,
+    sequenceCalls,
+    db: mockDb,
     setPeriodOpen: (open: boolean) => {
       periodOpen = open;
     },
@@ -669,6 +681,55 @@ describe('PostingEngineService (F18)', () => {
     expect(getSeqNum()).toBe(seqBefore);
   });
 
+  it('m9: reverseEntry appends balanced base-currency correction lines to the contra and rejects unbalanced ones (422)', async () => {
+    const { postingEngine, mockTx, entries, lines, ids } = createPostingHarness();
+    const post = () =>
+      postingEngine.postEntry(mockTx, {
+        companyId: ids.companyId,
+        branchId: ids.branchRydId,
+        postingDate: '2026-11-16',
+        sourceModule: 'ACCOUNTING',
+        sourceDocType: 'MANUAL_JOURNAL',
+        postedByUserId: ids.userId,
+        lines: [
+          { accountId: ids.cashAccId, debit: '100.0000', credit: '0.0000' },
+          { accountId: ids.revAccId, debit: '0.0000', credit: '100.0000' },
+        ],
+      });
+
+    const bad = await post();
+    await expect(
+      postingEngine.reverseEntry(mockTx, {
+        companyId: ids.companyId,
+        entryId: bad.id,
+        actorUserId: ids.userId,
+        extraLines: [{ accountId: ids.cashAccId, debit: '0.0040', credit: '0.0000' }],
+      }),
+    ).rejects.toThrow(/unbalanced/);
+    expect(entries.find((e) => e.id === bad.id)!.status).toBe('POSTED');
+
+    const orig = await post();
+    const contra = await postingEngine.reverseEntry(mockTx, {
+      companyId: ids.companyId,
+      entryId: orig.id,
+      actorUserId: ids.userId,
+      extraLines: [
+        { accountId: ids.cashAccId, debit: '0.0000', credit: '0.0040' },
+        { accountId: ids.expAccId, debit: '0.0040', credit: '0.0000' },
+      ],
+    });
+    const contraLines = lines.filter((l) => l.journalEntryId === contra.id);
+    expect(contraLines).toHaveLength(4);
+    expect(contraLines.slice(2)).toEqual([
+      expect.objectContaining({ accountId: ids.cashAccId, credit: '0.0040', baseCredit: '0.0040', lineNo: 3, currencyCode: 'SAR' }),
+      expect.objectContaining({ accountId: ids.expAccId, debit: '0.0040', baseDebit: '0.0040', lineNo: 4 }),
+    ]);
+    // totals include the correction on both sides, so header == sum of lines
+    expect(contra.totalDebit).toBe('100.0040');
+    expect(contra.totalCredit).toBe('100.0040');
+    expect(entries.find((e) => e.id === orig.id)!.status).toBe('REVERSED');
+  });
+
   it('rejects PATCH/DELETE on immutable journals (405) and enforces RBAC permissions on AccountingController', () => {
     const ctrl = new AccountingController(
       {} as AccountsService,
@@ -699,5 +760,254 @@ describe('PostingEngineService (F18)', () => {
         AccountingController.prototype.reverseJournal,
       ),
     ).toEqual([CORE_PERMISSIONS.accounting.journalReverse]);
+  });
+});
+
+describe('PostingEngineService hardening (Tier 5 / R2 ledger core)', () => {
+  const baseCtx = (
+    ids: { companyId: string; branchRydId: string; userId: string },
+    permissions: string[],
+  ): RequestContextData => ({
+    userId: ids.userId,
+    email: 'finance@erp.local',
+    companyId: ids.companyId,
+    activeBranchId: ids.branchRydId,
+    branchId: ids.branchRydId,
+    allowedBranchIds: null,
+    roleIds: [],
+    roles: ['FINANCE_MANAGER'],
+    permissions,
+    effectiveScope: 'COMPANY',
+    dataScope: 'COMPANY',
+    locale: 'en',
+    correlationId: 'corr-r2',
+  });
+
+  it('M7: provisions the (branch, JE, year) counter before taking the gapless value on post and on reversal', async () => {
+    const { postingEngine, mockTx, sequenceCalls, ids } = createPostingHarness();
+    const orig = await postingEngine.postEntry(mockTx, {
+      companyId: ids.companyId,
+      branchId: ids.branchRydId,
+      postingDate: '2027-01-05',
+      sourceModule: 'ACCOUNTING',
+      sourceDocType: 'MANUAL_JOURNAL',
+      postedByUserId: ids.userId,
+      lines: [
+        { accountId: ids.cashAccId, debit: '10.0000', credit: '0.0000' },
+        { accountId: ids.revAccId, debit: '0.0000', credit: '10.0000' },
+      ],
+    });
+    await postingEngine.reverseEntry(mockTx, {
+      companyId: ids.companyId,
+      entryId: orig.id,
+      actorUserId: ids.userId,
+      postingDate: '2027-01-06',
+    });
+    expect(sequenceCalls).toEqual([
+      'ensure:JE:2027-01-05',
+      'next:JE:2027-01-05',
+      'ensure:JE:2027-01-06',
+      'next:JE:2027-01-06',
+    ]);
+  });
+
+  it('m2: rejects line and total amounts that would overflow numeric(19,4) with 422 (no sequence consumed)', async () => {
+    const { postingEngine, mockTx, getSeqNum, ids } = createPostingHarness();
+    await expect(
+      postingEngine.postEntry(mockTx, {
+        companyId: ids.companyId,
+        branchId: ids.branchRydId,
+        postingDate: '2026-11-16',
+        sourceModule: 'ACCOUNTING',
+        sourceDocType: 'MANUAL_JOURNAL',
+        postedByUserId: ids.userId,
+        lines: [
+          { accountId: ids.cashAccId, debit: '1000000000000000.0000', credit: '0.0000' },
+          { accountId: ids.revAccId, debit: '0.0000', credit: '1000000000000000.0000' },
+        ],
+      }),
+    ).rejects.toThrow(/maximum supported value/);
+    // base amount overflow through the exchange rate (USD 500T x 3.75 > 1e15)
+    await expect(
+      postingEngine.postEntry(mockTx, {
+        companyId: ids.companyId,
+        branchId: ids.branchRydId,
+        postingDate: '2026-11-16',
+        sourceModule: 'ACCOUNTING',
+        sourceDocType: 'MANUAL_JOURNAL',
+        postedByUserId: ids.userId,
+        lines: [
+          { accountId: ids.cashAccId, currencyCode: 'USD', debit: '500000000000000.0000', credit: '0.0000' },
+          { accountId: ids.revAccId, currencyCode: 'USD', debit: '0.0000', credit: '500000000000000.0000' },
+        ],
+      }),
+    ).rejects.toThrow(UnprocessableEntityException);
+    expect(getSeqNum()).toBe(0);
+  });
+
+  it('m3: a reversal dated before the original posting date is rejected (422) without side effects', async () => {
+    const { postingEngine, mockTx, entries, getSeqNum, ids } = createPostingHarness();
+    const orig = await postingEngine.postEntry(mockTx, {
+      companyId: ids.companyId,
+      branchId: ids.branchRydId,
+      postingDate: '2026-11-16',
+      sourceModule: 'ACCOUNTING',
+      sourceDocType: 'MANUAL_JOURNAL',
+      postedByUserId: ids.userId,
+      lines: [
+        { accountId: ids.cashAccId, debit: '10.0000', credit: '0.0000' },
+        { accountId: ids.revAccId, debit: '0.0000', credit: '10.0000' },
+      ],
+    });
+    const seqBefore = getSeqNum();
+    await expect(
+      postingEngine.reverseEntry(mockTx, {
+        companyId: ids.companyId,
+        entryId: orig.id,
+        actorUserId: ids.userId,
+        postingDate: '2026-01-02',
+      }),
+    ).rejects.toThrow(/cannot precede the original posting date/);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.status).toBe('POSTED');
+    expect(getSeqNum()).toBe(seqBefore);
+    // same-day and later dates remain valid
+    const contra = await postingEngine.reverseEntry(mockTx, {
+      companyId: ids.companyId,
+      entryId: orig.id,
+      actorUserId: ids.userId,
+      postingDate: '2026-11-16',
+    });
+    expect(contra.postingDate).toBe('2026-11-16');
+  });
+
+  it('m1: manual journals ignore client-supplied provenance and are stamped ACCOUNTING/MANUAL_JOURNAL', async () => {
+    const { postingEngine, ids } = createPostingHarness();
+    const ctx = baseCtx(ids, ['accounting:journal:create', 'accounting:journal:post']);
+    const spoofed = {
+      postingDate: '2026-11-16',
+      sourceModule: 'sales',
+      sourceDocType: 'SALES_INVOICE',
+      sourceDocId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      sourceDocNumber: 'SINV-RYD-2026-00001',
+      memo: 'spoof attempt',
+      customData: {},
+      lines: [
+        { accountId: ids.cashAccId, debit: '10.0000', credit: '0.0000', currencyCode: 'SAR', exchangeRate: '1.000000' },
+        { accountId: ids.revAccId, debit: '0.0000', credit: '10.0000', currencyCode: 'SAR', exchangeRate: '1.000000' },
+      ],
+    };
+    const posted = await postingEngine.createManualJournal(ctx, spoofed);
+    expect(posted.sourceModule).toBe('ACCOUNTING');
+    expect(posted.sourceDocType).toBe('MANUAL_JOURNAL');
+    expect(posted.sourceDocId).toBe(posted.id);
+    expect(posted.sourceDocNumber).toBe(posted.entryNumber);
+  });
+
+  it('m1: the manual-journal DTO strips provenance and bounds lines/customData', async () => {
+    const line = (accountId: string, debit: string, credit: string) => ({
+      accountId,
+      debit,
+      credit,
+    });
+    const acc = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa1111';
+    const parsed = createManualJournalSchema.parse({
+      postingDate: '2026-11-16',
+      sourceModule: 'sales',
+      sourceDocType: 'SALES_INVOICE',
+      sourceDocId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      sourceDocNumber: 'X',
+      lines: [line(acc, '1', '0'), line(acc, '0', '1')],
+    });
+    expect(parsed).not.toHaveProperty('sourceModule');
+    expect(parsed).not.toHaveProperty('sourceDocType');
+    expect(parsed).not.toHaveProperty('sourceDocId');
+    expect(parsed).not.toHaveProperty('sourceDocNumber');
+
+    const tooMany = Array.from({ length: MAX_JOURNAL_LINES + 1 }, (_, i) =>
+      i % 2 === 0 ? line(acc, '1', '0') : line(acc, '0', '1'),
+    );
+    expect(
+      createManualJournalSchema.safeParse({ postingDate: '2026-11-16', lines: tooMany })
+        .success,
+    ).toBe(false);
+    const bigCustomData = Object.fromEntries(
+      Array.from({ length: 101 }, (_, i) => [`k${i}`, i]),
+    );
+    expect(
+      createManualJournalSchema.safeParse({
+        postingDate: '2026-11-16',
+        customData: bigCustomData,
+        lines: [line(acc, '1', '0'), line(acc, '0', '1')],
+      }).success,
+    ).toBe(false);
+  });
+
+  it('m1: control accounts (AR/AP/Inventory/GRNI) need accounting:journal:post_control on manual journals', async () => {
+    const { postingEngine, ids } = createPostingHarness();
+    const lines = [
+      { accountId: ids.arAccId, partnerId: ids.custId, debit: '777.0000', credit: '0.0000', currencyCode: 'SAR', exchangeRate: '1.000000' },
+      { accountId: ids.revAccId, debit: '0.0000', credit: '777.0000', currencyCode: 'SAR', exchangeRate: '1.000000' },
+    ];
+    const dto = { postingDate: '2026-11-16', customData: {}, lines };
+
+    const noControl = baseCtx(ids, ['accounting:journal:create', 'accounting:journal:post']);
+    await expect(postingEngine.createManualJournal(noControl, dto)).rejects.toThrow(
+      ForbiddenException,
+    );
+    // wildcard accounting:*:* includes post_control (FINANCE_MANAGER); explicit grant works too
+    const withControl = baseCtx(ids, [CORE_PERMISSIONS.accounting.journalPostControl]);
+    const posted = await postingEngine.createManualJournal(withControl, dto);
+    expect(posted.totalDebit).toBe('777.0000');
+    const admin = baseCtx(ids, ['*:*:*']);
+    await expect(postingEngine.createManualJournal(admin, dto)).resolves.toBeDefined();
+
+    // non-control accounts are unaffected
+    await expect(
+      postingEngine.createManualJournal(noControl, {
+        postingDate: '2026-11-16',
+        customData: {},
+        lines: [
+          { accountId: ids.cashAccId, debit: '5.0000', credit: '0.0000', currencyCode: 'SAR', exchangeRate: '1.000000' },
+          { accountId: ids.revAccId, debit: '0.0000', credit: '5.0000', currencyCode: 'SAR', exchangeRate: '1.000000' },
+        ],
+      }),
+    ).resolves.toBeDefined();
+  });
+
+  it('B2b: only manual journals can be reversed through the generic endpoint; document-owned entries get 409', async () => {
+    const { postingEngine, mockTx, entries, ids } = createPostingHarness();
+    const ctx = baseCtx(ids, ['*:*:*']);
+
+    const invoiceJe = await postingEngine.postEntry(mockTx, {
+      companyId: ids.companyId,
+      branchId: ids.branchRydId,
+      postingDate: '2026-11-16',
+      sourceModule: 'sales',
+      sourceDocType: 'SALES_INVOICE',
+      sourceDocId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      sourceDocNumber: 'SINV-RYD-2026-00001',
+      postedByUserId: ids.userId,
+      lines: [
+        { accountId: ids.arAccId, partnerId: ids.custId, debit: '115.0000', credit: '0.0000' },
+        { accountId: ids.revAccId, debit: '0.0000', credit: '115.0000' },
+      ],
+    });
+    await expect(
+      postingEngine.reverseManualJournal(ctx, invoiceJe.id, {}),
+    ).rejects.toThrow(/reverse it via the source document/);
+    expect(entries.find((e) => e.id === invoiceJe.id)!.status).toBe('POSTED');
+    expect(entries).toHaveLength(1);
+
+    const manual = await postingEngine.createManualJournal(ctx, {
+      postingDate: '2026-11-16',
+      customData: {},
+      lines: [
+        { accountId: ids.cashAccId, debit: '5.0000', credit: '0.0000', currencyCode: 'SAR', exchangeRate: '1.000000' },
+        { accountId: ids.revAccId, debit: '0.0000', credit: '5.0000', currencyCode: 'SAR', exchangeRate: '1.000000' },
+      ],
+    });
+    const reversed = await postingEngine.reverseManualJournal(ctx, manual.id, {});
+    expect(reversed.reversalOfEntryId).toBe(manual.id);
   });
 });

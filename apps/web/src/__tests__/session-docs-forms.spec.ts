@@ -2,7 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { buildLoginHref, sanitizeNextPath } from '@/lib/auth-redirect';
 import {
   buildDocumentPayload,
+  BASE_CURRENCY_RATE,
   canPrintDocuments,
+  documentOpenBalance,
+  hasCreditedAmount,
+  isBaseCurrency,
+  itemsRestrictedToSource,
+  linesOutsideSource,
+  sourceCurrencyPatch,
   findDocType,
   isPrintableStatus,
   PURCHASING_DOC_TYPES,
@@ -139,6 +146,63 @@ describe('document source lineage and permissions', () => {
       { domain: 'sales', docType: 'CREDIT_NOTE', mode: 'create', sourceRequired: true },
     );
     expect(res.ok && res.payload.sourceDocumentId).toBe('inv-1');
+  });
+
+  it('forces exchangeRate 1.000000 in the company base currency', () => {
+    const opts = { domain: 'sales' as const, docType: 'INVOICE', mode: 'create' as const, baseCurrency: 'SAR' };
+    const explicit = buildDocumentPayload({ ...state, currencyCode: 'sar', exchangeRate: '3.750000' }, opts);
+    expect(explicit.ok && explicit.payload.exchangeRate).toBe(BASE_CURRENCY_RATE);
+    expect(explicit.ok && explicit.payload.currencyCode).toBe('SAR');
+    // Blank currency defaults to base on the API, so the rate is forced too.
+    const blank = buildDocumentPayload({ ...state, currencyCode: '', exchangeRate: '2' }, opts);
+    expect(blank.ok && blank.payload.exchangeRate).toBe(BASE_CURRENCY_RATE);
+    const blankNoRate = buildDocumentPayload({ ...state, currencyCode: '', exchangeRate: '' }, opts);
+    expect(blankNoRate.ok && blankNoRate.payload.exchangeRate).toBe(BASE_CURRENCY_RATE);
+  });
+
+  it('keeps the entered rate for foreign currencies and when the base is unknown', () => {
+    const foreign = buildDocumentPayload(
+      { ...state, currencyCode: 'USD', exchangeRate: '3.750000' },
+      { domain: 'sales', docType: 'INVOICE', mode: 'create', baseCurrency: 'SAR' },
+    );
+    expect(foreign.ok && foreign.payload.exchangeRate).toBe('3.750000');
+    const unknownBase = buildDocumentPayload(
+      { ...state, currencyCode: 'SAR', exchangeRate: '2' },
+      { domain: 'sales', docType: 'INVOICE', mode: 'create' },
+    );
+    expect(unknownBase.ok && unknownBase.payload.exchangeRate).toBe('2');
+    expect(isBaseCurrency('sar', 'SAR')).toBe(true);
+    expect(isBaseCurrency('', 'SAR')).toBe(false);
+  });
+
+  it('defaults credit/debit note currency from the source and not for other types', () => {
+    expect(sourceCurrencyPatch('CREDIT_NOTE', { currencyCode: 'usd', exchangeRate: '3.800000' }, 'SAR')).toEqual({
+      currencyCode: 'USD',
+      exchangeRate: '3.800000',
+    });
+    expect(sourceCurrencyPatch('DEBIT_NOTE', { currencyCode: 'SAR', exchangeRate: '1.000000' }, 'SAR')).toEqual({
+      currencyCode: 'SAR',
+      exchangeRate: '1.000000',
+    });
+    expect(sourceCurrencyPatch('INVOICE', { currencyCode: 'USD', exchangeRate: '3' }, 'SAR')).toBeNull();
+    expect(sourceCurrencyPatch('CREDIT_NOTE', undefined, 'SAR')).toBeNull();
+  });
+
+  it('restricts invoice/bill items to the source delivery/receipt', () => {
+    expect(itemsRestrictedToSource('INVOICE', 'DELIVERY')).toBe(true);
+    expect(itemsRestrictedToSource('BILL', 'RECEIPT')).toBe(true);
+    expect(itemsRestrictedToSource('INVOICE', 'ORDER')).toBe(false);
+    expect(itemsRestrictedToSource('CREDIT_NOTE', 'INVOICE')).toBe(false);
+    expect(linesOutsideSource([{ itemId: 'a' }, { itemId: 'b' }, { itemId: '' }], [{ itemId: 'a' }])).toEqual([2]);
+  });
+
+  it('computes the document open balance with creditedAmount', () => {
+    expect(documentOpenBalance({ grandTotal: '115.0000', paidAmount: '15.0000', creditedAmount: '40.5000' })).toBe('59.5000');
+    expect(documentOpenBalance({ grandTotal: '115.0000', paidAmount: '15.0000' })).toBe('100.0000');
+    expect(documentOpenBalance({ grandTotal: '10.0000', paidAmount: '0.0000', creditedAmount: '20.0000' })).toBe('0.0000');
+    expect(hasCreditedAmount({ creditedAmount: '0.0000' })).toBe(false);
+    expect(hasCreditedAmount({})).toBe(false);
+    expect(hasCreditedAmount({ creditedAmount: '1.0000' })).toBe(true);
   });
 
   it('filters eligible sources like the API', () => {

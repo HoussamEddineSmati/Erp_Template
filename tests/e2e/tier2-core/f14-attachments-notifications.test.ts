@@ -8,7 +8,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('rejects disallowed executable MIME type uploads with HTTP 400 or 415', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const form = new FormData();
       form.append(
@@ -25,7 +25,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('sanitizes or rejects path-traversal filenames (../../etc/passwd)', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const form = new FormData();
       form.append('file', new Blob(['safe content'], { type: 'text/plain' }), '../../etc/passwd');
@@ -44,7 +44,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects cross-company attachment download attempts with HTTP 403 or 404', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const form = new FormData();
       form.append('file', new Blob(['tenant-secret'], { type: 'text/plain' }), 'secret.txt');
@@ -62,7 +62,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects reading or marking another user notification as read', async () => {
       const admin = new ErpApiClient();
-      await admin.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await admin.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const me = unwrapData<{ id?: string; user?: { id: string } }>(await admin.get('/auth/me'));
       const adminId = me.id ?? me.user?.id;

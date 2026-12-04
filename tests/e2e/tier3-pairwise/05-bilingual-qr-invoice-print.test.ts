@@ -124,7 +124,7 @@ describe('Tier 3 Pairwise (05): Bilingual Print × ZATCA TLV QR × Sales Invoice
     it('posts a Sales Invoice, verifies persisted TLV QR payload, and renders both EN (dir="ltr") and AR (dir="rtl") printable HTML with @media print', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );
@@ -181,7 +181,7 @@ describe('Tier 3 Pairwise (05): Bilingual Print × ZATCA TLV QR × Sales Invoice
     it('withholds final QR on DRAFT invoice and HTML-escapes XSS characters in bilingual print output without external font CDNs', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

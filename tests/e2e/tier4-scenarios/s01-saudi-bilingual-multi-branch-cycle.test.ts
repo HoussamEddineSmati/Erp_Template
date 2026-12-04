@@ -118,7 +118,7 @@ describe('Tier 4 Scenario S01: Saudi/MENA Bilingual Multi-Branch Monthly Commerc
       it('executes RYD & JED P2P/O2C cycle with branch-isolated sequences, ZATCA TLV QR, bilingual print, and balanced Trial Balance', async () => {
         const client = new ErpApiClient();
         assertStatus(
-          await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+          await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
           [200, 201],
           'Admin login',
         );

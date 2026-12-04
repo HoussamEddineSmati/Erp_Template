@@ -11,7 +11,11 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { CORE_PERMISSIONS, uuidSchema } from '@erp/shared';
+import {
+  boundedRecord,
+  CORE_PERMISSIONS,
+  uuidSchema,
+} from '@erp/shared';
 import { z } from 'zod';
 import {
   ReqContext,
@@ -26,6 +30,9 @@ import {
   type CustomFieldType,
   type UpdateCustomFieldInput,
 } from './custom-fields.service';
+
+const MAX_VALIDATION_RULE_KEYS = 50;
+const MAX_SELECT_OPTIONS = 500;
 
 const fieldTypeCompatSchema = z
   .string()
@@ -45,8 +52,8 @@ const createCustomFieldCompatSchema = z
     labelEn: z.string().trim().min(1).max(200),
     labelAr: z.string().trim().min(1).max(200),
     isRequired: z.boolean().default(false),
-    validationRules: z.record(z.unknown()).default({}),
-    options: z.array(z.string().trim().min(1)).optional(),
+    validationRules: boundedRecord(z.unknown(), MAX_VALIDATION_RULE_KEYS).default({}),
+    options: z.array(z.string().trim().min(1).max(200)).max(MAX_SELECT_OPTIONS).optional(),
     sortOrder: z.number().int().min(0).default(0),
   })
   .transform((data): CreateCustomFieldInput => ({
@@ -68,15 +75,15 @@ const updateCustomFieldSchema = z.object({
   labelEn: z.string().trim().min(1).max(200).optional(),
   labelAr: z.string().trim().min(1).max(200).optional(),
   isRequired: z.boolean().optional(),
-  validationRules: z.record(z.unknown()).optional(),
-  options: z.array(z.string().trim().min(1)).optional(),
+  validationRules: boundedRecord(z.unknown(), MAX_VALIDATION_RULE_KEYS).optional(),
+  options: z.array(z.string().trim().min(1).max(200)).max(MAX_SELECT_OPTIONS).optional(),
   sortOrder: z.number().int().min(0).optional(),
   isActive: z.boolean().optional(),
 });
 
 const validateCustomDataSchema = z.object({
   entityType: z.string().trim().min(2).max(64),
-  customData: z.record(z.unknown()),
+  customData: boundedRecord(z.unknown()),
 });
 
 const listCustomFieldsQuerySchema = z.object({

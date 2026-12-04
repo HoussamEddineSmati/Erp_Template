@@ -24,7 +24,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('propagates RequestContext tenant/locale headers (X-Company-Id, X-Branch-Id, Accept-Language)', async () => {
       const client = new ErpApiClient();
-      const loginRes = await client.login(
+      const loginRes = await client.loginCached(
         SEEDED_ADMIN_CREDENTIALS.email,
         SEEDED_ADMIN_CREDENTIALS.password,
       );
@@ -47,7 +47,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('returns standardized JSON envelope across protected core endpoints', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
       const companiesRes = await client.get('/org/companies');
       assertStatus(companiesRes, 200, 'GET /org/companies');
       expect(companiesRes.data).toBeDefined();

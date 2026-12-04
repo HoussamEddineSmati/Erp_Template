@@ -8,7 +8,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('concurrent N=10 Promise.all sequence allocations yield 10 unique gapless numbers (FOR UPDATE safety)', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const docType = runTag('CONC').replace(/[^A-Z0-9_]/gi, '_').slice(0, 20);
       assertStatus(
@@ -42,7 +42,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects sequence allocation for unconfigured/unknown docType with 404 or 400', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.post('/sequences/next', {
         docType: 'UNKNOWN_DOC_TYPE_XYZ',
@@ -53,7 +53,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('does not advance sequence counter when allocation request fails validation', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const docType = runTag('ROLL').replace(/[^A-Z0-9_]/gi, '_').slice(0, 20);
       await client.post('/sequences', {
@@ -84,7 +84,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('enforces cross-company sequence isolation', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const docType = runTag('TEN').replace(/[^A-Z0-9_]/gi, '_').slice(0, 20);
       await client.post('/sequences', {
@@ -103,7 +103,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects invalid padding (<= 0) and duplicate sequence definitions', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const badPad = await client.post('/sequences', {
         companyId: client.getContext().companyId,

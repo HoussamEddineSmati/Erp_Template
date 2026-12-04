@@ -1,4 +1,13 @@
-import { Body, Controller, Get, Param, Patch, Post } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Patch,
+  Post,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import {
   CORE_PERMISSIONS,
@@ -6,6 +15,7 @@ import {
   createRoleSchema,
   dataScopeSchema,
   localeSchema,
+  MAX_ID_LIST_ITEMS,
   uuidSchema,
 } from '@erp/shared';
 import { z } from 'zod';
@@ -30,7 +40,7 @@ const createUserCompatSchema = z.object({
   fullNameEn: z.string().trim().min(1).max(200),
   fullNameAr: z.string().trim().min(1).max(200),
   preferredLocale: localeSchema.default('en'),
-  roleIds: z.array(uuidSchema).default([]),
+  roleIds: z.array(uuidSchema).max(MAX_ID_LIST_ITEMS).default([]),
   dataScope: dataScopeSchema.optional(),
 });
 
@@ -40,7 +50,7 @@ const updateUserSchema = z.object({
   fullNameAr: z.string().trim().min(1).max(200).optional(),
   preferredLocale: localeSchema.optional(),
   isActive: z.boolean().optional(),
-  roleIds: z.array(uuidSchema).optional(),
+  roleIds: z.array(uuidSchema).max(MAX_ID_LIST_ITEMS).optional(),
 });
 
 @ApiTags('iam')
@@ -75,6 +85,17 @@ export class IamController {
     @Body(new ZodValidationPipe(updateUserSchema)) body: UpdateUserInput,
   ) {
     const data = await this.iamService.updateUser(ctx, id, body);
+    return { data };
+  }
+
+  @Post('users/:id/unlock')
+  @HttpCode(HttpStatus.OK)
+  @RequirePermissions(CORE_PERMISSIONS.iam.userManage)
+  async unlockUser(
+    @ReqContext() ctx: RequestContextData,
+    @Param('id', new ZodValidationPipe(uuidSchema)) id: string,
+  ) {
+    const data = await this.iamService.unlockUser(ctx, id);
     return { data };
   }
 

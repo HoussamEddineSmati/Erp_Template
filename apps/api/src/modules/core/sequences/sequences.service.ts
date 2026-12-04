@@ -66,6 +66,30 @@ interface LockedSequenceRow {
   padding: number;
 }
 
+/**
+ * Every gapless counter the platform consumes, per (branch, fiscal year). Provisioned by the seed,
+ * by createFiscalYear/createBranch and lazily by ensureSequenceForDate. STKR is the dedicated
+ * series for stock reversal vouchers (R2 M1): reversals must never consume the original
+ * document's series.
+ */
+export const STANDARD_DOC_TYPES = [
+  'SQ',
+  'SO',
+  'DN',
+  'SINV',
+  'SCN',
+  'PO',
+  'GRN',
+  'BILL',
+  'BDN',
+  'PAY',
+  'JE',
+  'STKA',
+  'STKT',
+  'STKR',
+  'JOB',
+] as const;
+
 const DOC_TYPE_ALIASES: Record<string, string> = {
   SALES_QUOTATION: 'SQ',
   SALES_ORDER: 'SO',
@@ -217,6 +241,27 @@ export class SequenceService {
     const prefix = (input.prefix ?? normalizedDocType).trim();
     const padding = input.padding ?? 5;
 
+    // Plain (non-locking) existence probe first. `INSERT ... ON CONFLICT DO NOTHING` on an
+    // existing key WAITS for any in-flight transaction that has updated that counter row, which
+    // turns "provision before use" into a lock-order cycle against nextValue() (observed as a
+    // 40P01 deadlock between concurrent reversals). The probe never blocks; the insert only runs
+    // for a genuinely missing counter.
+    const [existing] = await txOrDb
+      .select({ id: documentSequences.id })
+      .from(documentSequences)
+      .where(
+        and(
+          eq(documentSequences.companyId, input.companyId),
+          eq(documentSequences.branchId, input.branchId),
+          eq(documentSequences.docType, normalizedDocType),
+          eq(documentSequences.fiscalYear, input.fiscalYear),
+        ),
+      )
+      .limit(1);
+    if (existing) {
+      return;
+    }
+
     await txOrDb
       .insert(documentSequences)
       .values({
@@ -229,6 +274,28 @@ export class SequenceService {
         padding,
       })
       .onConflictDoNothing();
+  }
+
+  /**
+   * Idempotently provisions the (branch, docType, calendar year of `date`) counter so a posting in
+   * a year that has no counter yet (year rollover) does not fail with 404 (R2 M7).
+   */
+  async ensureSequenceForDate(
+    txOrDb: DbExecutor,
+    input: { companyId: string; branchId: string; docType: string; date: string },
+  ): Promise<void> {
+    const parsedDate = isoDateSchema.safeParse(input.date);
+    if (!parsedDate.success) {
+      throw new BadRequestException(
+        `Invalid sequence date '${input.date}': must be YYYY-MM-DD`,
+      );
+    }
+    await this.ensureSequence(txOrDb, {
+      companyId: input.companyId,
+      branchId: input.branchId,
+      docType: input.docType,
+      fiscalYear: Number(parsedDate.data.slice(0, 4)),
+    });
   }
 
   async listSequences(ctx: RequestContextData, branchId?: string) {

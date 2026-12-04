@@ -8,17 +8,18 @@
   - `apps/api/src/modules/verticals/*` (Client-Specific 40%) -> `modules/domains/*` & `modules/core/*` -> `packages/database` & `packages/shared`
   - **Rule**: `modules/domains/*` NEVER imports `modules/verticals/*`. `modules/core/*` NEVER imports `modules/domains/*` or `modules/verticals/*`.
 - **Immutable Append-Only Ledgers**: Posted `journal_entries` (`journal_entry_lines`) and `stock_ledger_entries` are NEVER updated or deleted; cancellations post contra-reversal entries (`REVERSED`).
-- **Locked Toolchain Pins (Node v24.13.0 / pnpm 11.7.0 / Windows)**:
+- **Toolchain pins (`engines`: node `>=24`, pnpm `>=11.7.0`; `packageManager: pnpm@11.7.0`; Windows-verified)**:
   - `typescript@~5.9.3` (CRITICAL: npm `latest` is `7.0.2`, incompatible with `@nestjs/cli@11.0.24`)
   - `zod@^3.25.76` (CRITICAL: pin v3, avoid v4 breaking API changes)
   - `tailwindcss@^3.4.19` + `postcss` + `autoprefixer` (pure JS, full logical RTL utilities `ms-*`, `me-*`, `ps-*`, `pe-*`, `text-start`, `text-end`)
   - `drizzle-orm@^0.45.4`, `drizzle-kit@^0.31.11`, `pg@^8.23.1`, `@types/pg@^8.23.1`
   - `decimal.js@^10.6.0`, `vitest@^5.1.2`, `turbo@^2.11.13`, `tsx@^4.23.15`
-  - `@nestjs/{core,common,platform-express}@^11.2.12`, `@nestjs/jwt@^11.0.2`, `@nestjs/swagger@^11.4.8`, `@nestjs/cli@^11.0.24`, `reflect-metadata@^0.2.2`, `rxjs@^7.8.2`, `bcryptjs@^3.0.3`, `ioredis@^6.1.0`, `@aws-sdk/client-s3@^3.1179.0`, `qrcode@^1.5.4`, `helmet@^8.3.0`
+  - `@nestjs/{core,common,platform-express}@^11.2.12`, `@nestjs/jwt@^11.0.2`, `@nestjs/swagger@^11.4.8`, `@nestjs/cli@^11.0.24`, `reflect-metadata@^0.2.2`, `rxjs@^7.8.2`, `bcryptjs@^3.0.3`, `@nestjs/throttler@~6.8.0`, `@aws-sdk/client-s3@^3.1179.0`, `qrcode@^1.5.4`, `helmet@^8.3.0`
   - `next@^15.5.29`, `react@^19.3.1`, `react-dom@^19.3.1`, `lucide-react@^1.84.0`, `qrcode@^1.5.4`
-  - Root `.npmrc` (`shamefully-hoist=true`) + root `package.json` `"pnpm": { "onlyBuiltDependencies": ["esbuild", "@swc/core", "sharp"] }`.
+  - pnpm 11 reads only registry/auth settings from `.npmrc`; the former `shamefully-hoist` "locked pin" was ignored by pnpm 11 and was removed (the workspace builds, tests and runs without hoisting). Workspace settings live in `pnpm-workspace.yaml`: `allowBuilds` (esbuild, @swc/core, sharp allowed; `@scarf/scarf` denied; replaces the ignored `package.json` `pnpm.onlyBuiltDependencies`).
+  - `ioredis` is **not** a dependency: the Redis container in `docker-compose.yml` is reserved (password-protected, unused by the API). Rate limiting is an in-memory per-process throttler.
 - **Privacy & Self-Hosted Compliance (R5)**:
-  - `NEXT_TELEMETRY_DISABLED=1` in `.env.example`, `turbo.json`, `package.json`, `next.config.*`.
+  - `NEXT_TELEMETRY_DISABLED=1`, `TURBO_TELEMETRY_DISABLED=1`, `DO_NOT_TRACK=1` in `.env.example`, `turbo.json`, `package.json` scripts, `next.config.*`.
   - **Zero** `next/font/google`, **zero** Google APIs/SDKs/CDNs (`fonts.googleapis.com`, `fonts.gstatic.com`), **zero** third-party analytics/telemetry. Self-hosted JWT + local FS / S3-compatible MinIO only.
 
 ## Code Layout
@@ -34,31 +35,32 @@ Erp_Template/
 │   ├── shared/                 # @erp/shared
 │   │   └── src/{money.ts,document-lifecycle.ts,permissions.ts,einvoice-qr.ts,dto/*,i18n/{en,ar,index}.ts,__tests__/*}
 │   └── database/               # @erp/database
-│       ├── drizzle.config.ts
+│       ├── drizzle.config.ts   # tablesFilter ['!v_*'] (vertical tables survive db:push --force)
 │       ├── migrations/
-│       └── src/{client.ts,seed.ts,index.ts,schema/{org,iam,platform,master-data,inventory,commercial,accounting}.schema.ts}
+│       └── src/{client.ts,seed.ts,harden.ts,harden.sql,index.ts,schema/{org,iam,platform,master-data,inventory,commercial,accounting}.schema.ts}
 ├── apps/
 │   ├── api/                    # @erp/api (NestJS 11)
 │   │   └── src/
 │   │       ├── main.ts, app.module.ts
-│   │       ├── common/{db,filters,guards,interceptors,context}/*
+│   │       ├── common/{config,db,filters,guards,interceptors,context,throttle}/*   # config/env.ts = fail-fast env validation
 │   │       └── modules/
 │   │           ├── core/{iam,org,sequences,workflow,audit,custom-fields,attachments,notifications,printing}/*
-│   │           ├── domains/{ledger-domains.module.ts,commercial-domains.module.ts,master-data,inventory,accounting,sales,purchasing,treasury,dashboard}/*
+│   │           ├── domains/{ledger-domains.module.ts,commercial-domains.module.ts,master-data,inventory,accounting,sales,purchasing,treasury,dashboard,commercial-integrity}/*
 │   │           └── verticals/{verticals.module.ts,README.md,sample-vertical/*}
 │   └── web/                    # @erp/web (Next.js 15 App Router)
+│       ├── security-headers.mjs # CSP + security headers (applied by next.config.mjs)
 │       └── src/
 │           ├── middleware.ts
 │           ├── lib/{api-client.ts,auth.ts,i18n.ts}
 │           ├── components/{erp/*,print/InvoicePrintTemplate.tsx}
 │           └── app/[locale]/{layout.tsx,login/*,(erp)/*}
 ├── tests/
-│   └── e2e/                    # Opaque-box E2E & Compliance Suite (Tiers 1-4) + Tier 5 hardening
-├── docker-compose.yml          # PostgreSQL 16 + Redis 7 (+ optional MinIO profile)
+│   └── e2e/                    # Opaque-box E2E & Compliance Suite (Tiers 1-4) + tier5-hardening/ (84 files / 407 tests)
+├── docker-compose.yml          # PostgreSQL 16 + Redis 7 (reserved, unused by the API) (+ optional MinIO profile)
 ├── pnpm-workspace.yaml
 ├── turbo.json
 ├── tsconfig.base.json
-├── .npmrc
+├── .npmrc                      # registry/auth only (pnpm 11)
 ├── .env.example
 ├── .gitignore
 ├── package.json
@@ -96,7 +98,7 @@ Every Survey feature assigned to a milestone (0 unassigned):
 | F24 | `apps/web` Reusable ERP UI Kit | `ErpShell`, `ErpDataTable`, `DocumentPageShell`, `EditableLinesGrid`, `CustomFieldsSection`, `AuditTimelineDrawer`, `InvoicePrintTemplate` (print-to-PDF + TLV QR) | M5 | Survey 2 |
 | F25 | `apps/web` Feature Pages | Login, Dashboard (`GET /api/v1/dashboard/summary`), Org, Master Data, Inventory, Sales (+ Print QR), Purchasing, Treasury, Accounting (CoA, Journal Entries at `/accounting/journal-entries`, Trial Balance, GL), Platform Admin — 63 pages | M6 | Survey 2 |
 | F26 | E2E Testing Suite (Tiers 1-4) & Verification | Opaque-box 4-tier test suite (`TEST_INFRA.md` -> `TEST_READY.md`) + `Vitest` ledger/engine invariants + RTL/compliance verification | E2E Track | Survey 2 |
-| F27 | Final E2E Pass & Tier 5 Hardening | 100% pass of Tiers 1-4, conditional Docker `drizzle-kit push` + seed check, Tier 5 white-box adversarial hardening & whole-project integrity audit | M7 (Final) | Survey 2 |
+| F27 | Final E2E Pass & Tier 5 Hardening | 100% pass of Tiers 1-4, Docker `drizzle-kit push` + seed + `db:harden`, Tier 5 white-box adversarial hardening (R1 security, R2 ledger/business invariants, R3 integrity) & whole-project integrity audit; `docs/handoff/M7_TIER5_HARDENING.md` | M7 (Final) ✅ DONE | Survey 2 |
 
 ## Milestones
 | # | Name | Scope | Dependencies | Status |
@@ -108,9 +110,11 @@ Every Survey feature assigned to a milestone (0 unassigned):
 | M5 | `apps/web` Shell, RTL & ERP UI Kit | F23–F24 (Next.js 15 `/en`+`/ar` RTL, logical CSS, local fonts, 7 UI Kit components) | M1 | DONE (sub_orch_m5_gen2) |
 | M6 | `apps/web` Feature Pages | F25 (All ERP pages across Dashboard, Org, Master, Inventory, Sales+Print, Purchasing, Treasury, Accounting, Admin) | M4, M5 | DONE (commit `830463b`) |
 | E2E | E2E Testing Track (Parallel) | F26 (`TEST_INFRA.md`, `tests/e2e/**` Tiers 1–4, `TEST_READY.md`) | M1 (runs parallel to M2–M6) | DONE (e2e_orch) |
-| M7 | Final Milestone (E2E Tiers 1–4 + Tier 5) | F27 (100% E2E pass, build/typecheck, compliance, conditional Docker DB push/seed, Tier 5 adversarial hardening, whole-project audit) | M6, E2E (`TEST_READY.md`) | IN PROGRESS — live DB + full E2E ✅ (345/345); Tier 5 hardening remaining |
+| M7 | Final Milestone (E2E Tiers 1–4 + Tier 5) | F27 (100% E2E pass, build/typecheck, compliance, Docker DB push/seed/harden, Tier 5 adversarial hardening, whole-project audit) | M6, E2E (`TEST_READY.md`) | ✅ DONE (2026-12-04): 84/84 files, 407/407 tests, 0 skipped |
 
-**M7 part 1 (2026-12-04, done):** Docker PostgreSQL 16 + Redis 7, `db:push --force` (NOT `db:migrate`; the `0001` migration is only the partial unique index `uq_stock_ledger_reversal_of_entry`, which is declared in `inventory.schema.ts:133` so `push` creates it — never mix `push` and `migrate` on one DB), idempotent `db:seed` (3 runs verified: users 3, companies 1, branches 2, roles 7, permissions 84 = 80 core + 4 vertical, sequences 28, accounts 28, items 3, partners 3), `pnpm build` 4/4, live `@erp/api` (`:4000`) + `@erp/web` (`:3000`) and `ERP_REQUIRE_FULL_APP=1` E2E: **73/73 files, 345/345 tests, 0 skipped, 0 failed** (on a FRESH database). Unit baselines: shared 25, api 143 (19 files), web 81 (7 files), typecheck 0. Fixes made in M7: seed now includes the 4 `verticals:job_order:*` permissions (ADMIN gets them via `*:*:*`); `seedDatabase()` is callable without args (opens/closes its own pool from `DATABASE_URL`); purchasing, sales and treasury-payment document creation call `SequenceService.ensureSequence` for the docDate/paymentDate year before `nextValue`; vertical permission IDs use their own seed UUID group (`10000024`) and role mappings use DB-read permission IDs. **Remaining in M7:** Tier 5 white-box adversarial hardening + whole-project integrity audit (plus the open follow-ups listed in `HANDOFF.md` §3).
+**M7 (2026-12-04, DONE).** Final gate on a FRESH database: Docker Postgres 16 -> `db:push --force` (NOT `db:migrate`; the `0001` migration is only the partial unique index `uq_stock_ledger_reversal_of_entry`, which the schema also declares, so `push` creates it; never mix `push` and `migrate`) -> `db:seed` (idempotent; permissions 85 = 81 core + 4 vertical) -> `db:harden` (append-only triggers + `credited_amount` backfill; run after every `db:push`) -> `pnpm build` (no `NODE_ENV` exported) -> API `start:dev-local` + web `start` (default throttles) -> `ERP_REQUIRE_FULL_APP=1` E2E = **84/84 files, 407/407 tests, 0 skipped, 0 failed**; ledger invariants clean and GL Inventory = stock value. Unit baselines: typecheck 0, `@erp/shared` 25, `@erp/api` 288, `@erp/web` 99, compliance 24. The suite requires a freshly seeded DB per run (tests mutate seed data); setup logins are cached (`ErpApiClient.loginCached`) so it runs under production-default rate limits.
+
+**Tier 5 (R1 security / R2 ledger & business invariants / R3 whole-project integrity; 2 review rounds)** - full findings -> fixes table, operational changes, API contract changes and known issues in [`M7_TIER5_HARDENING.md`](M7_TIER5_HARDENING.md). Contract additions: production-strict env validation (`apps/api/src/common/config/env.ts`; only `NODE_ENV=development|test` or `ALLOW_INSECURE_DEV_SECRETS=1` allow dev secrets; `JWT_REFRESH_SECRET` removed), `429` rate limits + account lockout + `POST /iam/users/:id/unlock`, `413` uploads, PG error mapping (`409`/`422`/`503`), permission `accounting:journal:post_control`, `STKR` reversal series, stock adjustments post to the GL, generic reversal endpoints limited to manual journals / stand-alone adjustment-transfer vouchers, CN/DN lineage caps with `credited_amount` (open balance = `grandTotal - paidAmount - creditedAmount`), realized FX gain/loss, DB-level append-only triggers (`harden.sql`), global lock order (`docs/architecture/03` section 6). **Deferred:** segregation of duties, posting-date override bounds, draft-number gaps, credit/debit of fully paid documents, CSP `'unsafe-inline'`, in-memory throttler.
 
 ## Interface Contracts
 
@@ -139,3 +143,9 @@ All 7 files under `packages/database/src/schema/`:
 - `StockLedgerService.recordMovement(tx, input)` (`FOR UPDATE` on `stock_balances`, negative-stock rejection, MWA cost, append-only `stock_ledger_entries`) & `reverseVoucher(tx, params)`.
 - `PostingEngineService.postEntry(tx, input)` (open fiscal period, leaf accounts only, AR/AP partner required, `SUM(baseDebit) === SUM(baseCredit)`, multi-currency lines, append-only) & `reverseEntry(tx, params)` (contra-entry + `REVERSED`).
 - `CustomFieldsService.validateCustomData(companyId, entityType, customData)` & `AuditService.log(tx, entry)`.
+
+### 4. Tier 5 additions (M7)
+- `PostingEngineService.postEntry` rejects manual journals on AR/AP/Inventory/GRNI control accounts without `accounting:journal:post_control`; `reverseEntry` accepts only manual journals from the generic endpoint (document-owned journals are reversed by their document).
+- `StockLedgerService.reverseVoucher` numbers reversals from the `STKR` series and returns `contraJournalEntryId`; `createAdjustment` returns `journalEntryId` / `journalEntryNumber`; `createTransfer` returns `journalEntryId`.
+- Every posting/reversal flow follows the global lock order in `docs/architecture/03-inventory-and-accounting-ledgers.md` section 6.
+- Ledger append-only is enforced in three layers (service logic, RESTRICT FKs + unique reversal indexes, `harden.sql` triggers).

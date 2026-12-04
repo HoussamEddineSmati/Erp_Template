@@ -79,6 +79,8 @@ export interface OpenDocument {
   status: string;
   grandTotal: string;
   paidAmount: string;
+  /** Amount settled by credit/debit notes (absent on older payloads = 0). */
+  creditedAmount?: string | null;
   currencyCode?: string;
   docDate?: string;
 }

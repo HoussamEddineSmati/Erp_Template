@@ -1,3 +1,5 @@
+import { buildSecurityHeaders } from './security-headers.mjs';
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
@@ -8,6 +10,17 @@ const nextConfig = {
   },
   env: {
     NEXT_TELEMETRY_DISABLED: '1',
+  },
+  async headers() {
+    return [
+      {
+        source: '/:path*',
+        headers: buildSecurityHeaders({
+          apiUrl: process.env.NEXT_PUBLIC_API_URL,
+          isDev: process.env.NODE_ENV !== 'production',
+        }),
+      },
+    ];
   },
 };
 

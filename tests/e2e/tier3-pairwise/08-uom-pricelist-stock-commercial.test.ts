@@ -116,7 +116,7 @@ describe('Tier 3 Pairwise (08): UoM Conversions × Price Lists × Stock base_qty
     it('receives 2 BOX (24 PCS) via P2P GRN and delivers 6 PCS via O2C Delivery leaving exact 18 PCS in stock_balances', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );
@@ -192,7 +192,7 @@ describe('Tier 3 Pairwise (08): UoM Conversions × Price Lists × Stock base_qty
     it('applies tiered Price List pricing and skips stock_ledger_entries for SERVICE items during Sales Invoice posting', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

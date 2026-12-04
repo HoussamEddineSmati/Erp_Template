@@ -190,7 +190,7 @@ describe('Tier 3 Pairwise (02): P2P Chain (Purchasing × Master Data × Inventor
     it('executes live P2P PO -> two sequential GRNs at differing unit costs (MWA update) -> Supplier Bill (GRNI + VAT Input + AP) -> Supplier Payment', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );
@@ -347,7 +347,7 @@ describe('Tier 3 Pairwise (02): P2P Chain (Purchasing × Master Data × Inventor
     it('rejects over-allocation against a Supplier Bill and enforces contra-reversal on posted Bill', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

@@ -31,7 +31,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('lists seeded companies and creates a new company with SAR base currency and EN/AR names', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const code = runTag('CO').slice(0, 16);
       const createRes = await client.post('/org/companies', {
@@ -50,7 +50,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('creates and lists Branches under an active Company', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const branchCode = runTag('BR').slice(0, 16);
       const createRes = await client.post('/org/branches', {
@@ -69,7 +69,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('creates a Fiscal Year with Fiscal Periods for the tenant company', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const yearNum = await pickAvailableYear(client, 2040);
       const fyRes = await client.post('/org/fiscal-years', {
@@ -83,7 +83,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('lists Fiscal Periods and resolves an OPEN period for posting dates', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const periodsRes = await client.get('/org/fiscal-periods');
       assertStatus(periodsRes, 200, 'GET /org/fiscal-periods');
@@ -94,7 +94,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('supports closing and reopening a Fiscal Period cleanly', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const yearNum = await pickAvailableYear(client, 2140);
       const fyRes = await client.post('/org/fiscal-years', {

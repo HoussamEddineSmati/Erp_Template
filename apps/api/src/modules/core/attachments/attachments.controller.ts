@@ -20,6 +20,7 @@ import {
   ReqContext,
   type RequestContextData,
 } from '../../../common/context/request-context';
+import { getMaxAttachmentBytes } from '../../../common/config/env';
 import { RequirePermissions } from '../../../common/decorators/require-permissions.decorator';
 import { ZodValidationPipe } from '../../../common/pipes/zod-validation.pipe';
 import {
@@ -46,7 +47,13 @@ export class AttachmentsController {
 
   @Post()
   @ApiConsumes('multipart/form-data')
-  @UseInterceptors(FileInterceptor('file'))
+  @UseInterceptors(
+    FileInterceptor('file', {
+      // Multer buffers the upload in memory: cap it at the transport level so an oversized or
+      // multi-part flood is rejected (413) before it is fully read.
+      limits: { fileSize: getMaxAttachmentBytes(), files: 1, fields: 10 },
+    }),
+  )
   @RequirePermissions(CORE_PERMISSIONS.attachments.upload)
   async upload(
     @ReqContext() ctx: RequestContextData,

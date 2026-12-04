@@ -102,7 +102,7 @@ describe('Tier 4 Scenario S12: Bilingual Arabic RTL Invoice Printing & ZATCA TLV
     it('posts an Arabic Sales Invoice, decodes persisted TLV QR, and renders RTL Arabic HTML with @media print and zero Google CDNs', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

@@ -20,6 +20,7 @@ Always read `HANDOFF.md` and `docs/handoff/PROJECT.md` before planning or editin
 
 ## 3. Privacy, Zero-Telemetry & Self-Hosted Compliance
 - Always keep `NEXT_TELEMETRY_DISABLED=1`.
+- Also keep `TURBO_TELEMETRY_DISABLED=1` and `DO_NOT_TRACK=1`.
 - **Prohibited**: `next/font/google`, Google Fonts CDN (`fonts.googleapis.com`, `fonts.gstatic.com`), Google APIs/SDKs, or any third-party analytics/telemetry. Use local/system fonts, self-hosted JWT auth, and local FS / S3-compatible MinIO storage abstractions only.
 
 ## 4. Bilingual EN/AR & RTL Standards (`apps/web`)
@@ -33,13 +34,22 @@ Always read `HANDOFF.md` and `docs/handoff/PROJECT.md` before planning or editin
 - `tailwindcss@^3.4.19`
 - `drizzle-orm@^0.45.4` / `drizzle-kit@^0.31.11`
 - `next@^15.5.29`
-- Keep root `.npmrc` (`shamefully-hoist=true`).
+- Runtime requirements: Node `>=24`, pnpm `>=11.7.0`. pnpm 11 reads only registry/auth settings from `.npmrc` (the old `shamefully-hoist` pin was ignored and removed); workspace settings (`allowBuilds`) live in `pnpm-workspace.yaml`.
 
-## 6. Verification Gate Before Merging Changes
+## 6. Security, Ledger & Operations Rules (Tier 5 / M7)
+- The API is production-strict by default (`apps/api/src/common/config/env.ts`): never add hard-coded secrets/fallbacks; only `NODE_ENV=development|test` (or `ALLOW_INSECURE_DEV_SECRETS=1`) may use dev placeholders. Local runs use `pnpm --filter @erp/api start:dev-local` (or `dev`); `start` forces production. Do not export `NODE_ENV=development` when running `pnpm build`.
+- After every `db:push` / `db:migrate` run `pnpm db:harden` (append-only triggers + `credited_amount` backfill; idempotent). Use `db:push`, never mix it with `db:migrate`. Existing DBs: `db:push` + `db:seed` + `db:harden`.
+- Respect the global lock order in `docs/architecture/03-inventory-and-accounting-ledgers.md` section 6 in every posting/reversal flow (documents -> period -> stock balances -> counters -> journal counter last). Document-owned journals/vouchers are reversed through their document; the generic endpoints only handle manual journals and stand-alone adjustment/transfer vouchers.
+- Manual journals on AR/AP/Inventory/GRNI control accounts need `accounting:journal:post_control`. Reversal vouchers use the `STKR` series.
+- Add any new runtime env var to `.env.example`, `turbo.json` `globalPassThroughEnv` and (if validated) `env.ts`.
+- Known deferred items (do not "fix" silently; see `docs/handoff/M7_TIER5_HARDENING.md` section 5): segregation of duties, posting-date override bounds, draft-number gaps, credit/debit of fully paid documents, CSP `'unsafe-inline'`, in-memory throttler.
+
+## 7. Verification Gate Before Merging Changes
 Run with `NEXT_TELEMETRY_DISABLED=1`:
-- `pnpm -r typecheck`
-- `pnpm --filter @erp/shared test`
-- `pnpm --filter @erp/api test`
-- `pnpm --filter @erp/web test`
+- `pnpm -r typecheck` (0 errors)
+- `pnpm --filter @erp/shared test` (25)
+- `pnpm --filter @erp/api test` (288)
+- `pnpm --filter @erp/web test` (99)
 - `pnpm build`
-- `pnpm exec vitest run --config tests/e2e/vitest.config.ts compliance/`
+- `pnpm exec vitest run --config tests/e2e/vitest.config.ts compliance/` (24)
+- For changes touching the API/DB/web behaviour: the full live gate on a FRESH database (`docs/handoff/TEST_READY.md`): `ERP_REQUIRE_FULL_APP=1` -> 84 files / 407 tests, 0 skipped.

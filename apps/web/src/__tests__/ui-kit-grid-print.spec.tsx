@@ -10,6 +10,9 @@ import {
   InvoicePrintTemplate,
   computeAuditFieldDiffs,
   computeGridTotals,
+  finalizeCustomDecimalInput,
+  isValidCustomDecimalString,
+  sanitizeCustomDecimalInput,
   generateZatcaQrDataUrl,
   generateZatcaQrSvg,
   recomputeLine,
@@ -128,6 +131,44 @@ describe('ERP UI Kit: EditableLinesGrid, CustomFields, AuditDrawer, DataTable & 
     expect(html).toContain('PRJ-99');
     expect(html).toContain('URGENT');
     expect(html).toContain('type="checkbox"');
+  });
+
+  it('keeps NUMBER/DECIMAL custom field values as exact decimal strings (no Number() precision loss)', () => {
+    const big = '12345678901234567.123456789';
+    expect(Number(big).toString()).not.toBe(big);
+    expect(sanitizeCustomDecimalInput(big)).toBe(big);
+    expect(sanitizeCustomDecimalInput('')).toBe('');
+    expect(sanitizeCustomDecimalInput('-')).toBe('-');
+    expect(sanitizeCustomDecimalInput('12.')).toBe('12.');
+    expect(sanitizeCustomDecimalInput('-0.50')).toBe('-0.50');
+    expect(sanitizeCustomDecimalInput('\u0661\u0662\u066b\u0665')).toBe('12.5');
+    expect(sanitizeCustomDecimalInput('1e5')).toBeNull();
+    expect(sanitizeCustomDecimalInput('1.2.3')).toBeNull();
+    expect(sanitizeCustomDecimalInput('abc')).toBeNull();
+
+    expect(isValidCustomDecimalString(big)).toBe(true);
+    expect(isValidCustomDecimalString('-3')).toBe(true);
+    expect(isValidCustomDecimalString('12.')).toBe(false);
+    expect(isValidCustomDecimalString('.5')).toBe(false);
+    expect(finalizeCustomDecimalInput('12.')).toBe('12');
+    expect(finalizeCustomDecimalInput('.5')).toBe('0.5');
+    expect(finalizeCustomDecimalInput('-')).toBe('');
+    expect(finalizeCustomDecimalInput(big)).toBe(big);
+
+    const html = renderToStaticMarkup(
+      <CustomFieldsSection
+        locale="en"
+        dict={getDictionary('en')}
+        definitions={[
+          { id: 'n1', fieldKey: 'weight', fieldType: 'NUMBER', labelEn: 'Weight', labelAr: 'الوزن', isRequired: false, sortOrder: 1 },
+        ]}
+        value={{ weight: big }}
+        onChange={() => undefined}
+      />,
+    );
+    expect(html).toContain(`value="${big}"`);
+    expect(html).not.toContain('type="number"');
+    expect(html).toContain('inputMode="decimal"');
   });
 
   it('computes audit diffs and renders AuditTimelineDrawer anchored at end-0', () => {

@@ -92,7 +92,7 @@ describe('Tier 4 Scenario S02: Partial Deliveries & Partial Multi-Invoice Paymen
     it('delivers 10 units as 4+6 across two invoices, allocates partial/final receipts, and rejects over-allocation', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

@@ -1,11 +1,9 @@
 import { Global, Inject, Module, type OnModuleDestroy } from '@nestjs/common';
 import { createDb, createPool, type ErpDatabase } from '@erp/database';
+import { getDatabaseUrl } from '../config/env';
 import { DRIZZLE_DB, PG_POOL } from './drizzle.tokens';
 
 type PgPool = ReturnType<typeof createPool>;
-
-const DEFAULT_DATABASE_URL =
-  'postgresql://erp:erp_dev_password@localhost:5432/erp_db';
 
 @Global()
 @Module({
@@ -13,8 +11,8 @@ const DEFAULT_DATABASE_URL =
     {
       provide: PG_POOL,
       useFactory: (): PgPool => {
-        const databaseUrl = process.env.DATABASE_URL ?? DEFAULT_DATABASE_URL;
-        return createPool(databaseUrl);
+        // Throws in production when DATABASE_URL is missing (dev default only outside production).
+        return createPool(getDatabaseUrl());
       },
     },
     {

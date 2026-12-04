@@ -5,8 +5,9 @@
   "type": "commonjs",
   "scripts": {
     "build": "nest build",
-    "dev": "nest start --watch",
-    "start": "node dist/main.js",
+    "dev": "cross-env NODE_ENV=development nest start --watch --exec \"node --env-file-if-exists=../../.env\"",
+    "start": "cross-env NODE_ENV=production node --env-file-if-exists=../../.env dist/main.js",
+    "start:dev-local": "cross-env NODE_ENV=development node --env-file-if-exists=../../.env dist/main.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "clean": "node -e \"require('fs').rmSync('dist',{recursive:true,force:true})\""
@@ -20,10 +21,10 @@
     "@nestjs/jwt": "^11.0.2",
     "@nestjs/platform-express": "^11.2.12",
     "@nestjs/swagger": "^11.4.8",
+    "@nestjs/throttler": "~6.8.0",
     "bcryptjs": "^3.0.3",
     "decimal.js": "^10.6.0",
     "helmet": "^8.3.0",
-    "ioredis": "^6.1.0",
     "qrcode": "^1.5.4",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",

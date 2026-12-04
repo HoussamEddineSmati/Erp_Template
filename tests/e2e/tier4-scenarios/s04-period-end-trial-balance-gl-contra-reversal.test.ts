@@ -57,7 +57,7 @@ describe('Tier 4 Scenario S04: Period-End Trial Balance, General Ledger & Contra
       it('posts a journal, reverses via contra-entry, verifies zero mutation of original PostgreSQL rows, blocks double-reversal, and reconciles Trial Balance', async () => {
         const client = new ErpApiClient();
         assertStatus(
-          await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+          await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
           [200, 201],
           'Admin login',
         );

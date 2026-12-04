@@ -8,7 +8,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('creates custom field definitions across supported data types (text, number, boolean, date, select)', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const keyPrefix = runTag('cf').toLowerCase().replace(/[^a-z0-9_]/g, '_');
       const createRes = await client.post('/custom-fields', {
@@ -28,7 +28,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('lists active custom field definitions filtered by entityType', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.get('/custom-fields?entityType=partner');
       assertStatus(res, 200, 'GET /custom-fields?entityType=partner');
@@ -37,7 +37,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('validates compliant custom_data JSONB payload against company definitions', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const fieldKey = runTag('cfv').toLowerCase().replace(/[^a-z0-9_]/g, '_');
       const createRes = await client.post('/custom-fields', {
@@ -65,7 +65,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('updates custom field bilingual labels and metadata cleanly', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const fieldKey = runTag('cfu').toLowerCase().replace(/[^a-z0-9_]/g, '_');
       const createdRes = await client.post('/custom-fields', {
@@ -92,7 +92,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('deactivates a custom field definition cleanly without deleting historical data', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const fieldKey = runTag('cfd').toLowerCase().replace(/[^a-z0-9_]/g, '_');
       const createdRes = await client.post('/custom-fields', {

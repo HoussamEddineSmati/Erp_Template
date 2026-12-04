@@ -4,9 +4,11 @@ import { useEffect, useMemo } from 'react';
 import { formatMoneyDisplay, pickLocalized } from '@/lib/i18n';
 import {
   allocationTotals,
+  allocationsOverOpen,
   autoAllocate,
   effectivePaymentCurrency,
   filterDocsByCurrency,
+  hasOpenBalance,
   pruneAllocations,
   openDocumentsPath,
   outstandingOf,
@@ -82,7 +84,7 @@ export function PaymentForm({ draft, onChange, readOnly, lockType, issues, showI
     () =>
       filterDocsByCurrency(
         toArray<OpenDocument>(openDocs.data).filter(
-          (d) => outstandingOf(d) !== '0.0000' || (readOnly && allocations[d.id] !== undefined),
+          (d) => hasOpenBalance(d) || (readOnly && allocations[d.id] !== undefined),
         ),
         readOnly ? '' : paymentCurrency,
       ),
@@ -113,6 +115,10 @@ export function PaymentForm({ draft, onChange, readOnly, lockType, issues, showI
   const totals = allocationTotals(
     draft.amount,
     Object.values(draft.allocations).map((v) => ({ allocatedAmount: v })),
+  );
+  const overOpen = useMemo(
+    () => (readOnly ? new Set<string>() : new Set(allocationsOverOpen(draft.allocations, docs))),
+    [draft.allocations, docs, readOnly],
   );
   const has = (code: PaymentDraftIssue) => showIssues && issues.includes(code);
 
@@ -360,6 +366,7 @@ export function PaymentForm({ draft, onChange, readOnly, lockType, issues, showI
                           inputMode="decimal"
                           aria-label={`${L.allocatedAmount} ${doc.docNumber}`}
                           className={`${inputClass} w-36 text-end`}
+                          aria-invalid={overOpen.has(doc.id) ? true : undefined}
                           value={draft.allocations[doc.id] ?? ''}
                           disabled={readOnly}
                           placeholder="0.0000"
@@ -392,6 +399,11 @@ export function PaymentForm({ draft, onChange, readOnly, lockType, issues, showI
           {has('ALLOCATION_EXCEEDS') || totals.exceeds ? (
             <p role="alert" className="text-xs text-rose-700">
               {L.allocationExceeds}
+            </p>
+          ) : null}
+          {overOpen.size > 0 ? (
+            <p role="alert" className="text-xs text-rose-700">
+              {L.allocationExceedsOpen}
             </p>
           ) : null}
           {has('ALLOCATION_INVALID') ? (

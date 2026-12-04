@@ -39,6 +39,8 @@ const auditQuerySchema = z.object({
   pageSize: z.coerce.number().int().min(1).max(200).default(50),
 });
 
+const entityTypeParamSchema = z.string().min(1).max(64);
+
 type AuditQueryDto = z.infer<typeof auditQuerySchema>;
 
 @ApiTags('audit')
@@ -77,7 +79,8 @@ export class AuditController {
   @RequirePermissions(CORE_PERMISSIONS.audit.read)
   async getEntityHistory(
     @ReqContext() ctx: RequestContextData,
-    @Param('entityType') entityType: string,
+    @Param('entityType', new ZodValidationPipe(entityTypeParamSchema))
+    entityType: string,
     @Param('entityId', new ZodValidationPipe(uuidSchema)) entityId: string,
   ) {
     const data = await this.auditService.getEntityHistory(

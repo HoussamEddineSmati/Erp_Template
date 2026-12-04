@@ -60,7 +60,7 @@ describe('Tier 4 Scenario S05: 60/40 Client Vertical Extension Workflow', () => 
     it('validates custom_data via /custom-fields/validate and executes sample-vertical job order allocating JOB sequence, deducting stock, posting GL & writing audit log', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

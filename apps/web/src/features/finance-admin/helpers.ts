@@ -307,9 +307,38 @@ export function openDocumentsPath(paymentType: PaymentType): { path: string; doc
     : { path: '/purchasing/documents', docType: 'BILL' };
 }
 
-export function outstandingOf(doc: Pick<OpenDocument, 'grandTotal' | 'paidAmount'>): string {
-  const rem = subMoney(doc.grandTotal, doc.paidAmount);
+/** Open balance = grandTotal - paidAmount - creditedAmount (missing/blank creditedAmount = 0), floored at 0. */
+export function outstandingOf(
+  doc: Pick<OpenDocument, 'grandTotal' | 'paidAmount'> & { creditedAmount?: string | null },
+): string {
+  const credited = doc.creditedAmount && doc.creditedAmount.trim() !== '' ? doc.creditedAmount : '0';
+  const rem = subMoney(subMoney(doc.grandTotal, doc.paidAmount), credited);
   return compareDecimal(rem, '0') > 0 ? rem : roundMoney('0');
+}
+
+/** True when the document still has a positive open balance (eligible for allocation). */
+export function hasOpenBalance(
+  doc: Pick<OpenDocument, 'grandTotal' | 'paidAmount'> & { creditedAmount?: string | null },
+): boolean {
+  return compareDecimal(outstandingOf(doc), '0') > 0;
+}
+
+/** Ids of documents whose allocated amount exceeds the document open balance (exact decimals). */
+export function allocationsOverOpen(
+  allocations: Readonly<Record<string, string>>,
+  docs: ReadonlyArray<Parameters<typeof outstandingOf>[0] & { id: string }>,
+): string[] {
+  const out: string[] = [];
+  for (const doc of docs) {
+    const raw = (allocations[doc.id] ?? '').trim();
+    if (raw === '' || !isMoneyInput(raw)) {
+      continue;
+    }
+    if (compareDecimal(raw, outstandingOf(doc)) > 0) {
+      out.push(doc.id);
+    }
+  }
+  return out;
 }
 
 export interface AllocationTotals {

@@ -49,7 +49,7 @@ function extractList<T>(res: ApiResponse<unknown>): T[] {
 
 async function loginAs(email: string, password: string): Promise<ErpApiClient> {
   const client = new ErpApiClient();
-  const res = await client.login(email, password);
+  const res = await client.loginCached(email, password);
   assertStatus(res, [200, 201], `Login as ${email}`);
   return client;
 }

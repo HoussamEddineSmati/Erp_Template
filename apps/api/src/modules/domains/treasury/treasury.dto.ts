@@ -4,7 +4,6 @@ import {
   createBankCashAccountSchema,
   createPaymentEntrySchema,
   currencyCodeSchema,
-  customDataSchema,
   isoDateSchema,
   nonNegativeMoneySchema,
   paginationQuerySchema,
@@ -26,6 +25,16 @@ export {
   paymentTargetTypeSchema,
   paymentTypeSchema,
 };
+
+/** Upper bounds on client-controlled collections (R2: zod .max() on arrays/records). */
+const MAX_ALLOCATIONS = 200;
+const MAX_CUSTOM_DATA_KEYS = 100;
+
+const boundedCustomDataSchema = z
+  .record(z.unknown())
+  .refine((rec) => Object.keys(rec).length <= MAX_CUSTOM_DATA_KEYS, {
+    message: `customData cannot contain more than ${MAX_CUSTOM_DATA_KEYS} keys`,
+  });
 
 function hasDuplicateAllocationTargets(
   allocations: ReadonlyArray<{ targetType: string; targetId: string }>,
@@ -123,8 +132,8 @@ export const createPaymentEntryBodySchema = z
       'Payment amount must be positive',
     ),
     memo: z.string().trim().max(1000).optional(),
-    customData: customDataSchema,
-    allocations: z.array(paymentAllocationInputSchema).default([]),
+    customData: boundedCustomDataSchema.default({}),
+    allocations: z.array(paymentAllocationInputSchema).max(MAX_ALLOCATIONS).default([]),
   })
   .refine(
     (data) => !hasDuplicateAllocationTargets(data.allocations),
@@ -163,8 +172,8 @@ export const updatePaymentEntrySchema = z
       )
       .optional(),
     memo: z.string().trim().max(1000).nullable().optional(),
-    customData: z.record(z.unknown()).optional(),
-    allocations: z.array(paymentAllocationInputSchema).optional(),
+    customData: boundedCustomDataSchema.optional(),
+    allocations: z.array(paymentAllocationInputSchema).max(MAX_ALLOCATIONS).optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: 'At least one field must be provided for update',

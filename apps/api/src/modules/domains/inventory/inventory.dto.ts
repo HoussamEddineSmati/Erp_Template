@@ -3,12 +3,27 @@ import {
   createWarehouseSchema,
   isoDateSchema,
   paginationQuerySchema,
-  stockAdjustmentSchema,
-  stockTransferSchema,
+  stockAdjustmentSchema as sharedStockAdjustmentSchema,
+  stockTransferSchema as sharedStockTransferSchema,
   uuidSchema,
 } from '@erp/shared';
 
-export { createWarehouseSchema, stockAdjustmentSchema, stockTransferSchema };
+export { createWarehouseSchema };
+
+/** Upper bound on client-controlled line arrays (R2: zod .max() on arrays). */
+export const MAX_STOCK_VOUCHER_LINES = 500;
+
+export const stockAdjustmentSchema = sharedStockAdjustmentSchema.extend({
+  lines: sharedStockAdjustmentSchema.shape.lines.max(MAX_STOCK_VOUCHER_LINES),
+});
+
+export const stockTransferSchema = sharedStockTransferSchema.refine(
+  (data) => data.lines.length <= MAX_STOCK_VOUCHER_LINES,
+  {
+    message: `A transfer cannot contain more than ${MAX_STOCK_VOUCHER_LINES} lines`,
+    path: ['lines'],
+  },
+);
 
 const booleanQuerySchema = z.preprocess((val) => {
   if (val === 'true' || val === true) return true;

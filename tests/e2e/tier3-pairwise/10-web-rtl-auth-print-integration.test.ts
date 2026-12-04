@@ -87,7 +87,7 @@ describe('Tier 3 Pairwise (10): Web RTL/LTR × UI Kit Print × Auth Gate × R5 P
       it('verifies Web auth gate on protected ERP routes and bilingual Sales Invoice print page availability', async () => {
         const client = new ErpApiClient();
         assertStatus(
-          await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+          await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
           [200, 201],
           'API login for Web+API alignment',
         );

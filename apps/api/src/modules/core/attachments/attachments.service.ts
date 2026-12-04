@@ -10,6 +10,7 @@ import {
   UnsupportedMediaTypeException,
 } from '@nestjs/common';
 import { and, attachments, branches, desc, eq, inArray } from '@erp/database';
+import { getMaxAttachmentBytes } from '../../../common/config/env';
 import type { RequestContextData } from '../../../common/context/request-context';
 import {
   DRIZZLE_DB,
@@ -42,8 +43,6 @@ const ALLOWED_MIME_TYPES = new Set<string>([
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
 ]);
 
-const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
-
 function sanitizeFileName(rawName: string): string {
   const base = path.posix.basename(rawName.replace(/\\/g, '/'));
   const cleaned = base
@@ -62,9 +61,7 @@ export class AttachmentsService {
     @Inject(STORAGE_PROVIDER) private readonly storage: StorageProvider,
     private readonly auditService: AuditService,
   ) {
-    const envMax = Number(process.env.MAX_ATTACHMENT_BYTES);
-    this.maxBytes =
-      Number.isFinite(envMax) && envMax > 0 ? envMax : DEFAULT_MAX_BYTES;
+    this.maxBytes = getMaxAttachmentBytes();
   }
 
   async upload(

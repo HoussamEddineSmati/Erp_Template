@@ -17,6 +17,7 @@ import {
   eq,
   gte,
   inArray,
+  journalEntries,
   lte,
   or,
   salesDocumentLines,
@@ -64,8 +65,25 @@ import {
   type PostJournalLineInput,
   PostingEngineService,
 } from '../accounting/posting-engine.service';
-import { StockLedgerService } from '../inventory/stock-ledger.service';
+import {
+  StockLedgerService,
+  type StockValueJournalLine,
+} from '../inventory/stock-ledger.service';
 import { WarehousesService } from '../inventory/warehouses.service';
+import {
+  assertFxPlugWithinBound,
+  assertMoneyWithinRange,
+  assertNoPostedChildren,
+  assertQtyWithinCapacity,
+  assertQtyWithinRange,
+  assertReversalDateNotBeforeOriginal,
+  enforceBaseCurrencyRate,
+  listPostedChildren,
+  loadLineQtyByItem,
+  qtyMapFromLines,
+  sumPostedChildQtyByItem,
+  toBaseAmount,
+} from '../commercial-integrity/commercial-integrity';
 import { MasterDataService } from '../master-data/master-data.service';
 import type {
   CreateSalesDocumentBodyDto,
@@ -201,6 +219,7 @@ interface LockedSalesDocumentRow {
   tax_total: string;
   grand_total: string;
   paid_amount: string;
+  credited_amount: string;
   qr_payload: string | null;
   journal_entry_id: string | null;
   reversed_by_document_id: string | null;
@@ -271,6 +290,7 @@ function mapLockedSalesDoc(row: LockedSalesDocumentRow): SalesDocumentSelect {
     taxTotal: row.tax_total,
     grandTotal: row.grand_total,
     paidAmount: row.paid_amount,
+    creditedAmount: row.credited_amount ?? '0.0000',
     qrPayload: row.qr_payload,
     journalEntryId: row.journal_entry_id,
     reversedByDocumentId: row.reversed_by_document_id,
@@ -333,7 +353,7 @@ export class SalesService {
                  source_document_id, partner_id, warehouse_id,
                  doc_date, due_date, status, current_workflow_step,
                  currency_code, exchange_rate, subtotal, discount_amount,
-                 tax_total, grand_total, paid_amount, qr_payload,
+                 tax_total, grand_total, paid_amount, credited_amount, qr_payload,
                  journal_entry_id, reversed_by_document_id, notes,
                  custom_data, created_by_user_id, posted_by_user_id, posted_at,
                  created_at, updated_at
@@ -546,12 +566,52 @@ export class SalesService {
     return sourceDoc;
   }
 
+  private assertCreditNoteCurrencyMatchesInvoice(
+    docType: SalesDocType,
+    sourceDoc: SalesDocumentSelect | null,
+    currencyCode: string,
+  ): void {
+    if (
+      docType === 'CREDIT_NOTE' &&
+      sourceDoc &&
+      sourceDoc.currencyCode.toUpperCase() !== currencyCode.toUpperCase()
+    ) {
+      throw new UnprocessableEntityException(
+        `CREDIT_NOTE currency ${currencyCode} must match the source INVOICE currency ${sourceDoc.currencyCode}`,
+      );
+    }
+  }
+
+  /**
+   * A credit note reverses the invoice at the invoice's own rate (R2 m5): any other rate would
+   * leave a permanent FX difference between AR and the credit it clears. Omitted rates are
+   * inherited from the invoice (see inheritedCreditNoteRate); an explicit different rate is a 422.
+   */
+  private assertCreditNoteRateMatchesInvoice(
+    docType: SalesDocType,
+    sourceDoc: SalesDocumentSelect | null,
+    exchangeRate: string,
+  ): void {
+    if (
+      docType === 'CREDIT_NOTE' &&
+      sourceDoc &&
+      !toDecimal(roundRate(sourceDoc.exchangeRate)).equals(
+        toDecimal(roundRate(exchangeRate)),
+      )
+    ) {
+      throw new UnprocessableEntityException(
+        `CREDIT_NOTE exchangeRate ${exchangeRate} must equal the source INVOICE ${sourceDoc.docNumber} exchangeRate ${sourceDoc.exchangeRate}`,
+      );
+    }
+  }
+
   private async resolveCurrencyAndRate(
     txOrDb: DbExecutor,
     companyId: string,
     docDate: string,
     requestedCurrencyCode?: string,
     requestedExchangeRate?: string,
+    inheritedExchangeRate?: string,
   ): Promise<{
     company: typeof companies.$inferSelect;
     currencyCode: string;
@@ -572,14 +632,26 @@ export class SalesService {
     ).toUpperCase();
 
     let exchangeRate: string;
-    if (requestedExchangeRate !== undefined) {
-      const dRate = toDecimal(requestedExchangeRate);
+    // Base-currency documents are always rate 1; any other supplied rate is rejected.
+    // Foreign-currency documents keep a client-supplied rate (or the dated rate table).
+    const baseRate = enforceBaseCurrencyRate(
+      currencyCode,
+      company.baseCurrencyCode,
+      requestedExchangeRate,
+    );
+    if (baseRate) {
+      exchangeRate = baseRate;
+    } else if (
+      requestedExchangeRate !== undefined ||
+      inheritedExchangeRate !== undefined
+    ) {
+      const dRate = toDecimal(
+        (requestedExchangeRate ?? inheritedExchangeRate) as string,
+      );
       if (dRate.lte(0)) {
         throw new BadRequestException('exchangeRate must be greater than zero');
       }
       exchangeRate = roundRate(dRate);
-    } else if (currencyCode === company.baseCurrencyCode.toUpperCase()) {
-      exchangeRate = '1.000000';
     } else {
       exchangeRate = await this.accountingConfigService.resolveExchangeRate(
         txOrDb,
@@ -623,6 +695,14 @@ export class SalesService {
         qty: line.qty,
       });
 
+      assertQtyWithinRange(line.qty, `Line ${i + 1} qty`);
+      assertQtyWithinRange(converted.baseQty, `Line ${i + 1} base quantity`);
+      assertMoneyWithinRange(line.unitPrice, `Line ${i + 1} unitPrice`);
+      assertMoneyWithinRange(
+        line.discountAmount ?? '0',
+        `Line ${i + 1} discountAmount`,
+      );
+
       let resolvedTaxRate = '0.000000';
       let resolvedTaxId: string | null = null;
       if (line.taxId) {
@@ -657,6 +737,10 @@ export class SalesService {
         throw err;
       }
 
+      assertMoneyWithinRange(amounts.lineSubtotal, `Line ${i + 1} subtotal`);
+      assertMoneyWithinRange(amounts.taxAmount, `Line ${i + 1} taxAmount`);
+      assertMoneyWithinRange(amounts.lineTotal, `Line ${i + 1} lineTotal`);
+
       computedLines.push({
         lineNo: i + 1,
         itemId: line.itemId,
@@ -684,6 +768,11 @@ export class SalesService {
         lineTotal: l.lineTotal,
       })),
     );
+
+    assertMoneyWithinRange(totals.subtotal, 'Document subtotal');
+    assertMoneyWithinRange(totals.discountTotal, 'Document discountAmount');
+    assertMoneyWithinRange(totals.taxTotal, 'Document taxTotal');
+    assertMoneyWithinRange(totals.grandTotal, 'Document grandTotal');
 
     return { computedLines, totals };
   }
@@ -901,7 +990,7 @@ export class SalesService {
         dto.docType,
         dto.warehouseId,
       );
-      await this.validateSourceDocumentLineage(
+      const createSourceDoc = await this.validateSourceDocumentLineage(
         tx,
         ctx,
         dto.docType,
@@ -924,12 +1013,30 @@ export class SalesService {
         dto.docDate,
         dto.currencyCode,
         dto.exchangeRate,
+        dto.docType === 'CREDIT_NOTE' && createSourceDoc
+          ? createSourceDoc.exchangeRate
+          : undefined,
+      );
+
+      this.assertCreditNoteCurrencyMatchesInvoice(
+        dto.docType,
+        createSourceDoc,
+        currencyCode,
+      );
+      this.assertCreditNoteRateMatchesInvoice(
+        dto.docType,
+        createSourceDoc,
+        exchangeRate,
       );
 
       const { computedLines, totals } = await this.buildComputedLines(
         tx,
         ctx.companyId,
         dto.lines,
+      );
+      assertMoneyWithinRange(
+        toBaseAmount(totals.grandTotal, exchangeRate),
+        'Document grandTotal in base currency',
       );
 
       const seqDocType = SEQ_DOC_TYPE_MAP[dto.docType];
@@ -971,6 +1078,7 @@ export class SalesService {
           taxTotal: totals.taxTotal,
           grandTotal: totals.grandTotal,
           paidAmount: '0.0000',
+          creditedAmount: '0.0000',
           qrPayload: null,
           journalEntryId: null,
           reversedByDocumentId: null,
@@ -1074,11 +1182,12 @@ export class SalesService {
         dto.sourceDocumentId !== undefined
           ? dto.sourceDocumentId
           : existing.sourceDocumentId;
+      let updateSourceDoc: SalesDocumentSelect | null = null;
       if (
         dto.sourceDocumentId !== undefined ||
         dto.partnerId !== undefined
       ) {
-        await this.validateSourceDocumentLineage(
+        updateSourceDoc = await this.validateSourceDocumentLineage(
           tx,
           ctx,
           existing.docType,
@@ -1098,15 +1207,54 @@ export class SalesService {
             )
           : existing.customData;
 
+      // A credit note's currency/rate are tied to its invoice even when only those fields change
+      // (R2 m5): load the invoice when the lineage block above did not.
+      let rateSourceDoc = updateSourceDoc;
+      if (
+        !rateSourceDoc &&
+        existing.docType === 'CREDIT_NOTE' &&
+        nextSourceDocId
+      ) {
+        [rateSourceDoc = null] = await tx
+          .select()
+          .from(salesDocuments)
+          .where(
+            and(
+              eq(salesDocuments.id, nextSourceDocId),
+              eq(salesDocuments.companyId, ctx.companyId),
+            ),
+          )
+          .limit(1);
+      }
+      const nextCurrencyForRate = (
+        dto.currencyCode ?? existing.currencyCode
+      ).toUpperCase();
       const { currencyCode, exchangeRate } = await this.resolveCurrencyAndRate(
         tx,
         ctx.companyId,
         nextDocDate,
         dto.currencyCode ?? existing.currencyCode,
-        dto.exchangeRate ??
-          (dto.currencyCode && dto.currencyCode !== existing.currencyCode
+        dto.exchangeRate,
+        existing.docType === 'CREDIT_NOTE' &&
+          rateSourceDoc &&
+          rateSourceDoc.currencyCode.toUpperCase() === nextCurrencyForRate
+          ? rateSourceDoc.exchangeRate
+          : dto.currencyCode &&
+              dto.currencyCode.toUpperCase() !==
+                existing.currencyCode.toUpperCase()
             ? undefined
-            : existing.exchangeRate),
+            : existing.exchangeRate,
+      );
+
+      this.assertCreditNoteCurrencyMatchesInvoice(
+        existing.docType,
+        rateSourceDoc,
+        currencyCode,
+      );
+      this.assertCreditNoteRateMatchesInvoice(
+        existing.docType,
+        rateSourceDoc,
+        exchangeRate,
       );
 
       let subtotal = existing.subtotal;
@@ -1157,6 +1305,11 @@ export class SalesService {
           .where(eq(salesDocumentLines.documentId, existing.id))
           .orderBy(asc(salesDocumentLines.lineNo));
       }
+
+      assertMoneyWithinRange(
+        toBaseAmount(grandTotal, exchangeRate),
+        'Document grandTotal in base currency',
+      );
 
       const [updated] = await tx
         .update(salesDocuments)
@@ -1222,7 +1375,7 @@ export class SalesService {
       actorUserId: ctx.userId,
       actorRoleIds: ctx.roleIds,
       allowAdminOverride: ctx.roles.includes('ADMIN'),
-      amount: doc.grandTotal,
+      amount: toBaseAmount(doc.grandTotal, doc.exchangeRate),
       comment: dto.comment,
     });
 
@@ -1358,6 +1511,247 @@ export class SalesService {
     return this.transitionWorkflowAction(ctx, id, 'REJECT', dto);
   }
 
+  private async resolveOriginalPostingDate(
+    tx: ErpTransaction,
+    ctx: RequestContextData,
+    doc: SalesDocumentSelect,
+  ): Promise<string | null> {
+    if (doc.journalEntryId) {
+      const [je] = await tx
+        .select({ postingDate: journalEntries.postingDate })
+        .from(journalEntries)
+        .where(
+          and(
+            eq(journalEntries.id, doc.journalEntryId),
+            eq(journalEntries.companyId, ctx.companyId),
+          ),
+        )
+        .limit(1);
+      if (je) {
+        return je.postingDate;
+      }
+    }
+    const [entry] = await tx
+      .select({ postingDate: stockLedgerEntries.postingDate })
+      .from(stockLedgerEntries)
+      .where(
+        and(
+          eq(stockLedgerEntries.companyId, ctx.companyId),
+          eq(stockLedgerEntries.voucherType, SEQ_DOC_TYPE_MAP[doc.docType]),
+          eq(stockLedgerEntries.voucherId, doc.id),
+          eq(stockLedgerEntries.isReversal, false),
+        ),
+      )
+      .limit(1);
+    return entry?.postingDate ?? null;
+  }
+
+  /**
+   * Source-document lineage integrity, evaluated at POST time while the source
+   * document row is locked FOR UPDATE (so concurrent siblings serialise).
+   * Quantities are compared in item base UoM.
+   */
+  private async enforceLineageOnPost(
+    tx: ErpTransaction,
+    ctx: RequestContextData,
+    doc: SalesDocumentSelect,
+    sourceDoc: SalesDocumentSelect | null,
+    lines: SalesDocumentLineSelect[],
+  ): Promise<void> {
+    const companyId = ctx.companyId;
+    const requested = qtyMapFromLines(lines);
+
+    if (doc.docType === 'CREDIT_NOTE') {
+      await this.applyCreditNoteToInvoice(tx, doc, sourceDoc, requested);
+      return;
+    }
+
+    if (!sourceDoc) {
+      return;
+    }
+
+    if (doc.docType === 'DELIVERY' && sourceDoc.docType === 'ORDER') {
+      // A stock-moving INVOICE already issued from this ORDER deducted the goods.
+      assertNoPostedChildren(
+        await listPostedChildren(tx, 'sales', {
+          companyId,
+          sourceId: sourceDoc.id,
+          excludeId: doc.id,
+          docType: 'INVOICE',
+          warehouseOnly: true,
+        }),
+        'Cannot post DELIVERY: the source ORDER already has a stock-deducting INVOICE posted (stock would be deducted twice)',
+      );
+      assertQtyWithinCapacity({
+        requested,
+        capacity: await loadLineQtyByItem(tx, 'sales', sourceDoc.id),
+        used: await sumPostedChildQtyByItem(tx, 'sales', {
+          companyId,
+          sourceId: sourceDoc.id,
+          excludeId: doc.id,
+          docType: 'DELIVERY',
+        }),
+        capacityLabel: 'ordered',
+        usedLabel: 'delivered',
+      });
+      return;
+    }
+
+    if (doc.docType === 'INVOICE' && sourceDoc.docType === 'ORDER') {
+      if (doc.warehouseId) {
+        // Invoice with a warehouse deducts stock itself (see shouldAdjustStock);
+        // it must not coexist with deliveries of the same order.
+        assertNoPostedChildren(
+          await listPostedChildren(tx, 'sales', {
+            companyId,
+            sourceId: sourceDoc.id,
+            excludeId: doc.id,
+            docType: 'DELIVERY',
+          }),
+          'Cannot post a stock-deducting INVOICE on an ORDER that already has POSTED deliveries (stock would be deducted twice); invoice the delivery instead or remove the warehouse',
+        );
+      }
+      assertQtyWithinCapacity({
+        requested,
+        capacity: await loadLineQtyByItem(tx, 'sales', sourceDoc.id),
+        used: await sumPostedChildQtyByItem(tx, 'sales', {
+          companyId,
+          sourceId: sourceDoc.id,
+          excludeId: doc.id,
+          docType: 'INVOICE',
+          viaDocType: 'DELIVERY',
+        }),
+        capacityLabel: 'ordered',
+        usedLabel: 'invoiced',
+      });
+      return;
+    }
+
+    if (doc.docType === 'INVOICE' && sourceDoc.docType === 'DELIVERY') {
+      assertNoPostedChildren(
+        await listPostedChildren(tx, 'sales', {
+          companyId,
+          sourceId: sourceDoc.id,
+          excludeId: doc.id,
+          docType: 'INVOICE',
+        }),
+        'The source DELIVERY has already been invoiced',
+      );
+      assertQtyWithinCapacity({
+        requested,
+        capacity: await loadLineQtyByItem(tx, 'sales', sourceDoc.id),
+        used: new Map(),
+        capacityLabel: 'delivered',
+        usedLabel: 'invoiced',
+      });
+
+      if (sourceDoc.sourceDocumentId) {
+        // Order-level cap across all deliveries; lock the ORDER so invoices
+        // raised from different deliveries of it serialise.
+        const order = await this.lockDocumentForUpdate(
+          tx,
+          companyId,
+          sourceDoc.sourceDocumentId,
+        );
+        if (order.docType === 'ORDER') {
+          assertQtyWithinCapacity({
+            requested,
+            capacity: await loadLineQtyByItem(tx, 'sales', order.id),
+            used: await sumPostedChildQtyByItem(tx, 'sales', {
+              companyId,
+              sourceId: order.id,
+              excludeId: doc.id,
+              docType: 'INVOICE',
+              viaDocType: 'DELIVERY',
+            }),
+            capacityLabel: 'ordered',
+            usedLabel: 'invoiced',
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * CREDIT_NOTE -> INVOICE: validates the credit against the source invoice and
+   * increments sales_documents.credited_amount (open balance =
+   * grandTotal - paidAmount - creditedAmount) under the invoice row lock.
+   *
+   * A credit is REFUSED (409) when it would drive the open balance below zero, i.e. when
+   * grandTotal - paidAmount - (alreadyCredited + thisCredit) < 0. There is no customer-credit /
+   * overpayment ledger: a (partly) paid invoice can only be credited up to its still-open
+   * amount; to credit more, unallocate (reverse) the payment allocation(s) first.
+   */
+  private async applyCreditNoteToInvoice(
+    tx: ErpTransaction,
+    doc: SalesDocumentSelect,
+    sourceDoc: SalesDocumentSelect | null,
+    requested: ReturnType<typeof qtyMapFromLines>,
+  ): Promise<void> {
+    if (!sourceDoc || sourceDoc.docType !== 'INVOICE') {
+      throw new UnprocessableEntityException(
+        'CREDIT_NOTE must reference a POSTED INVOICE via sourceDocumentId',
+      );
+    }
+    if (sourceDoc.partnerId !== doc.partnerId) {
+      throw new UnprocessableEntityException(
+        'CREDIT_NOTE partner must match the source INVOICE partner',
+      );
+    }
+    if (sourceDoc.currencyCode.toUpperCase() !== doc.currencyCode.toUpperCase()) {
+      throw new UnprocessableEntityException(
+        `CREDIT_NOTE currency ${doc.currencyCode} must match the source INVOICE currency ${sourceDoc.currencyCode}`,
+      );
+    }
+
+    const nextCredited = addMoney(sourceDoc.creditedAmount, doc.grandTotal);
+    if (toDecimal(nextCredited).gt(sourceDoc.grandTotal)) {
+      const creditable = subMoney(sourceDoc.grandTotal, sourceDoc.creditedAmount);
+      throw new UnprocessableEntityException(
+        `CREDIT_NOTE total ${doc.grandTotal} exceeds the remaining creditable amount ${creditable} of the source INVOICE ${sourceDoc.docNumber}`,
+      );
+    }
+    if (
+      !toDecimal(roundRate(sourceDoc.exchangeRate)).equals(
+        toDecimal(roundRate(doc.exchangeRate)),
+      )
+    ) {
+      throw new UnprocessableEntityException(
+        `CREDIT_NOTE exchangeRate ${doc.exchangeRate} must equal the source INVOICE ${sourceDoc.docNumber} exchangeRate ${sourceDoc.exchangeRate}`,
+      );
+    }
+    const openAfter = subMoney(
+      subMoney(sourceDoc.grandTotal, sourceDoc.paidAmount),
+      nextCredited,
+    );
+    if (toDecimal(openAfter).lt(0)) {
+      throw new ConflictException(
+        `CREDIT_NOTE ${doc.docNumber} cannot be posted: INVOICE ${sourceDoc.docNumber} has payments allocated (paid ${sourceDoc.paidAmount}, already credited ${sourceDoc.creditedAmount}, grand total ${sourceDoc.grandTotal}), so this credit of ${doc.grandTotal} would make its open balance negative. Unallocate (reverse) the payment first, then post the credit note`,
+      );
+    }
+
+    if (doc.warehouseId) {
+      assertQtyWithinCapacity({
+        requested,
+        capacity: await loadLineQtyByItem(tx, 'sales', sourceDoc.id),
+        used: await sumPostedChildQtyByItem(tx, 'sales', {
+          companyId: doc.companyId,
+          sourceId: sourceDoc.id,
+          excludeId: doc.id,
+          docType: 'CREDIT_NOTE',
+          warehouseOnly: true,
+        }),
+        capacityLabel: 'invoiced',
+        usedLabel: 'returned',
+      });
+    }
+
+    await tx
+      .update(salesDocuments)
+      .set({ creditedAmount: nextCredited, updatedAt: new Date() })
+      .where(eq(salesDocuments.id, sourceDoc.id));
+  }
+
   async postDocument(
     ctx: RequestContextData,
     id: string,
@@ -1384,7 +1778,7 @@ export class SalesService {
         actorUserId: ctx.userId,
         actorRoleIds: ctx.roleIds,
         allowAdminOverride: ctx.roles.includes('ADMIN'),
-        amount: doc.grandTotal,
+        amount: toBaseAmount(doc.grandTotal, doc.exchangeRate),
       });
 
       const postingDate = dto.postingDate ?? doc.docDate;
@@ -1446,6 +1840,8 @@ export class SalesService {
       if (!company) {
         throw new NotFoundException(`Company '${ctx.companyId}' not found`);
       }
+
+      await this.enforceLineageOnPost(tx, ctx, doc, sourceDoc, lines);
 
       if (doc.docType === 'DELIVERY') {
         if (!doc.warehouseId) {
@@ -1817,6 +2213,7 @@ export class SalesService {
           if (!toDecimal(fxDiff).isZero()) {
             const needDebit = toDecimal(fxDiff).lt(0);
             const absDiff = roundMoney(toDecimal(fxDiff).abs());
+            assertFxPlugWithinBound(absDiff, jeLines.length, doc.docNumber);
             const fxRoundingAccountId = await this.resolveCompanyAccountId(
               tx,
               ctx.companyId,
@@ -1938,6 +2335,23 @@ export class SalesService {
         );
       }
 
+      const dependents = await listPostedChildren(tx, 'sales', {
+        companyId: ctx.companyId,
+        sourceId: doc.id,
+        excludeId: doc.id,
+      });
+      assertNoPostedChildren(
+        dependents,
+        `Cannot reverse ${doc.docType} ${doc.docNumber} while dependent documents are still POSTED; reverse them first`,
+      );
+
+      if (dto.postingDate) {
+        assertReversalDateNotBeforeOriginal(
+          dto.postingDate,
+          await this.resolveOriginalPostingDate(tx, ctx, doc),
+        );
+      }
+
       const wf = await this.workflowService.transition(tx, {
         companyId: ctx.companyId,
         branchId: doc.branchId,
@@ -1949,24 +2363,31 @@ export class SalesService {
         actorUserId: ctx.userId,
         actorRoleIds: ctx.roleIds,
         allowAdminOverride: ctx.roles.includes('ADMIN'),
-        amount: doc.grandTotal,
+        amount: toBaseAmount(doc.grandTotal, doc.exchangeRate),
         comment: dto.reason,
       });
 
-      let contraEntryId: string | null = null;
-      if (doc.journalEntryId) {
-        const contra = await this.postingEngineService.reverseEntry(tx, {
-          companyId: ctx.companyId,
-          entryId: doc.journalEntryId,
-          actorUserId: ctx.userId,
-          postingDate: dto.postingDate,
-          reason: dto.reason,
-          correlationId: ctx.correlationId,
-          ipAddress: ctx.ipAddress ?? null,
-        });
-        contraEntryId = contra.id;
+      if (doc.docType === 'CREDIT_NOTE' && doc.sourceDocumentId) {
+        // Under the source INVOICE row lock: give the credited amount back.
+        const invoice = await this.lockDocumentForUpdate(
+          tx,
+          ctx.companyId,
+          doc.sourceDocumentId,
+        );
+        const remaining = subMoney(invoice.creditedAmount, doc.grandTotal);
+        await tx
+          .update(salesDocuments)
+          .set({
+            // clamp: CNs posted before credited_amount existed were never counted
+            creditedAmount: toDecimal(remaining).lt(0) ? '0.0000' : remaining,
+            updatedAt: new Date(),
+          })
+          .where(eq(salesDocuments.id, invoice.id));
       }
 
+      // Lock order (docs/architecture/03 section 6): document(s) -> fiscal period -> stock
+      // balances -> STKR counter (all inside reverseVoucher) -> journal counter LAST. The stock
+      // side therefore runs before the journal reversal; a posting flow takes the same order.
       const seqDocType = SEQ_DOC_TYPE_MAP[doc.docType];
       const [existingStock] = await tx
         .select({ id: stockLedgerEntries.id })
@@ -1981,8 +2402,9 @@ export class SalesService {
         )
         .limit(1);
 
+      let journalAdjustmentLines: StockValueJournalLine[] = [];
       if (existingStock) {
-        await this.stockLedgerService.reverseVoucher(tx, {
+        const stockReversal = await this.stockLedgerService.reverseVoucher(tx, {
           companyId: ctx.companyId,
           voucherType: seqDocType,
           voucherId: doc.id,
@@ -1992,6 +2414,24 @@ export class SalesService {
           correlationId: ctx.correlationId,
           ipAddress: ctx.ipAddress ?? null,
         });
+        journalAdjustmentLines = stockReversal?.journalAdjustmentLines ?? [];
+      }
+
+      let contraEntryId: string | null = null;
+      if (doc.journalEntryId) {
+        const contra = await this.postingEngineService.reverseEntry(tx, {
+          companyId: ctx.companyId,
+          entryId: doc.journalEntryId,
+          actorUserId: ctx.userId,
+          postingDate: dto.postingDate,
+          reason: dto.reason,
+          correlationId: ctx.correlationId,
+          ipAddress: ctx.ipAddress ?? null,
+          ...(journalAdjustmentLines.length > 0
+            ? { extraLines: journalAdjustmentLines }
+            : {}),
+        });
+        contraEntryId = contra.id;
       }
 
       const [reversed] = await tx

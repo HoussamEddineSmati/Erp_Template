@@ -12,12 +12,32 @@ import {
   uuidSchema,
 } from '@erp/shared';
 
-export {
-  createAccountSchema,
-  createExchangeRateSchema,
-  createJournalEntrySchema,
-  createTaxRateSchema,
-};
+export { createAccountSchema, createExchangeRateSchema, createTaxRateSchema };
+
+/** Upper bounds on client-controlled collections (R2: zod .max() on arrays/records). */
+export const MAX_JOURNAL_LINES = 500;
+const MAX_CUSTOM_DATA_KEYS = 100;
+
+/**
+ * Body of POST /accounting/journals. Provenance (sourceModule / sourceDocType / sourceDocId /
+ * sourceDocNumber) is server-owned and therefore intentionally absent: unknown keys are stripped,
+ * so a client can no longer spoof another module's documents (R2 m1).
+ */
+export const createManualJournalSchema = createJournalEntrySchema
+  .omit({
+    sourceModule: true,
+    sourceDocType: true,
+    sourceDocId: true,
+    sourceDocNumber: true,
+  })
+  .extend({
+    lines: createJournalEntrySchema.shape.lines.max(MAX_JOURNAL_LINES),
+    customData: createJournalEntrySchema.shape.customData.refine(
+      (rec) => Object.keys(rec).length <= MAX_CUSTOM_DATA_KEYS,
+      { message: `customData cannot contain more than ${MAX_CUSTOM_DATA_KEYS} keys` },
+    ),
+  });
+export type CreateManualJournalDto = z.infer<typeof createManualJournalSchema>;
 
 const booleanQuerySchema = z.preprocess((val) => {
   if (val === 'true' || val === true) return true;

@@ -3,6 +3,9 @@ import {
   localeSchema,
   nonNegativeMoneySchema,
   uuidSchema,
+  boundedRecord,
+  MAX_ID_LIST_ITEMS,
+  MAX_WORKFLOW_STEPS,
 } from './common.dto';
 
 export const createSequenceSchema = z.object({
@@ -28,7 +31,7 @@ export const createWorkflowDefinitionSchema = z.object({
   nameAr: z.string().trim().min(1).max(200),
   minAmount: nonNegativeMoneySchema.default('0.0000'),
   isActive: z.boolean().default(true),
-  steps: z.array(workflowStepInputSchema).min(1),
+  steps: z.array(workflowStepInputSchema).min(1).max(MAX_WORKFLOW_STEPS),
 });
 
 export const workflowTransitionSchema = z.object({
@@ -55,7 +58,7 @@ export const createCustomFieldDefinitionSchema = z.object({
   labelEn: z.string().trim().min(1).max(200),
   labelAr: z.string().trim().min(1).max(200),
   isRequired: z.boolean().default(false),
-  validationRules: z.record(z.unknown()).default({}),
+  validationRules: boundedRecord(z.unknown()).default({}),
   sortOrder: z.number().int().min(0).default(0),
 });
 
@@ -66,7 +69,7 @@ export const createRoleSchema = z.object({
   nameEn: z.string().trim().min(1).max(200),
   nameAr: z.string().trim().min(1).max(200),
   dataScope: dataScopeSchema.default('BRANCH'),
-  permissionIds: z.array(uuidSchema).default([]),
+  permissionIds: z.array(uuidSchema).max(MAX_ID_LIST_ITEMS).default([]),
 });
 
 export const createUserSchema = z.object({
@@ -76,7 +79,7 @@ export const createUserSchema = z.object({
   fullNameEn: z.string().trim().min(1).max(200),
   fullNameAr: z.string().trim().min(1).max(200),
   preferredLocale: localeSchema.default('en'),
-  roleIds: z.array(uuidSchema).min(1),
+  roleIds: z.array(uuidSchema).min(1).max(MAX_ID_LIST_ITEMS),
 });
 
 export type CreateSequenceDto = z.infer<typeof createSequenceSchema>;

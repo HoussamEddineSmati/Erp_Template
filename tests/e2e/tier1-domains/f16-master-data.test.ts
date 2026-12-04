@@ -82,7 +82,7 @@ function extractList<T>(res: ApiResponse<unknown>): T[] {
 
 async function loginAdmin(): Promise<ErpApiClient> {
   const client = new ErpApiClient();
-  const loginRes = await client.login(
+  const loginRes = await client.loginCached(
     SEEDED_ADMIN_CREDENTIALS.email,
     SEEDED_ADMIN_CREDENTIALS.password,
   );

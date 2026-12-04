@@ -8,7 +8,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('rejects duplicate company or branch code within the same tenant with 409 or 400', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const dupCode = runTag('DUPB').slice(0, 16);
       const first = await client.post('/org/branches', {
@@ -30,7 +30,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects overlapping Fiscal Year date ranges for the same company', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const baseYear = 2110 + Math.floor(Math.random() * 40);
       const first = await client.post('/org/fiscal-years', {
@@ -52,7 +52,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects creating a branch for a non-existent company UUID', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.post('/org/branches', {
         companyId: crypto.randomUUID(),
@@ -65,7 +65,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects resolving an open period for dates falling inside a CLOSED fiscal period', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const year = 2160 + Math.floor(Math.random() * 30);
       const fyRes = await client.post('/org/fiscal-years', {
@@ -95,7 +95,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('isolates branches strictly between separate companies (cross-company lookup returns empty/403)', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const coCode = runTag('CO2').slice(0, 16);
       const coRes = await client.post('/org/companies', {

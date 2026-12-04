@@ -11,3 +11,7 @@ uploads/
 *.log
 .DS_Store
 Thumbs.db
+.env.*
+!.env.example
+*.pem
+docker-compose.override.yml

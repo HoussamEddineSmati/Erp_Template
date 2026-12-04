@@ -7,6 +7,7 @@ import {
   UnprocessableEntityException,
 } from '@nestjs/common';
 import {
+  accounts,
   and,
   asc,
   companies,
@@ -14,6 +15,8 @@ import {
   eq,
   gte,
   inArray,
+  isNull,
+  journalEntries,
   lte,
   sql,
   stockBalances,
@@ -41,6 +44,7 @@ import { assertBranchAccess } from '../../../common/guards/scope.guard';
 import { AuditService } from '../../core/audit/audit.service';
 import { OrgService } from '../../core/org/org.service';
 import { SequenceService } from '../../core/sequences/sequences.service';
+import { PostingEngineService } from '../accounting/posting-engine.service';
 import { MasterDataService } from '../master-data/master-data.service';
 import type {
   ListBalancesQueryDto,
@@ -50,6 +54,22 @@ import type {
 import { WarehousesService } from './warehouses.service';
 
 type SqlCondition = NonNullable<Parameters<typeof and>[number]>;
+
+/** Voucher types that may be reversed through the generic inventory endpoint (R2 B2a). */
+export const STOCK_ADJUSTMENT_VOUCHER = 'STOCK_ADJUSTMENT';
+export const STOCK_TRANSFER_VOUCHER = 'STOCK_TRANSFER';
+const GENERIC_REVERSIBLE_VOUCHERS: Readonly<Record<string, string>> = {
+  STOCK_ADJUSTMENT: STOCK_ADJUSTMENT_VOUCHER,
+  STKA: STOCK_ADJUSTMENT_VOUCHER,
+  STOCK_TRANSFER: STOCK_TRANSFER_VOUCHER,
+  STKT: STOCK_TRANSFER_VOUCHER,
+};
+
+/** Dedicated gapless series for every stock reversal voucher (R2 M1). */
+export const STOCK_REVERSAL_DOC_TYPE = 'STKR';
+
+/** Provenance of the GL entry that mirrors a stock adjustment (R2 B3). */
+export const STOCK_ADJUSTMENT_JE_SOURCE_MODULE = 'inventory';
 
 export interface RecordStockMovementInput {
   companyId: string;
@@ -69,6 +89,44 @@ export interface RecordStockMovementInput {
   reversalOfEntryId?: string | null;
   skipServiceItems?: boolean;
   createdByUserId: string;
+}
+
+/**
+ * What recordMovement returns: the persisted ledger row plus `revaluationAmount`, the part of
+ * the movement's inventory-value effect that is NOT the movement's own cost (signed; positive =
+ * inventory value up). It is already included in `totalCost`, so the ledger sum keeps equalling
+ * the balance, and the owning document MUST post the matching GL line:
+ *   - negative-stock recovery true-up (inflow crossing from qty < 0 to >= 0): the shortfall units
+ *     were costed at the carrying average when issued; the true-up re-prices them at the incoming
+ *     cost. Counter-account = COGS (Dr COGS / Cr Inventory when negative).
+ *   - rounding residue absorbed by a receipt reversal (R2 m9): counter-account = Inventory
+ *     Adjustment. Surfaced through reverseVoucher().journalAdjustmentLines.
+ * Zero for every ordinary movement.
+ */
+export type StockMovementEntry = typeof stockLedgerEntries.$inferSelect & {
+  revaluationAmount: string;
+};
+
+/** Reads the revaluation off a recordMovement result ('0.0000' when absent, e.g. in test doubles). */
+export function revaluationOf(
+  entry: { revaluationAmount?: string } | null | undefined,
+): string {
+  return entry?.revaluationAmount ?? '0.0000';
+}
+
+/**
+ * A receipt reversal that leaves zero quantity with at most this much value is a rounding
+ * residue of the moving-average maths (4-dp money, per-movement rounding), not a consumed
+ * receipt: it is absorbed into the reversal entry (R2 m9). Anything larger stays a 409.
+ */
+export const STOCK_REVERSAL_RESIDUE_TOLERANCE = '0.0100';
+
+/** One balanced-by-the-caller GL line produced from stock value movements. */
+export interface StockValueJournalLine {
+  accountId: string;
+  description: string;
+  debit: string;
+  credit: string;
 }
 
 export interface ReverseStockVoucherInput {
@@ -136,7 +194,20 @@ export class StockLedgerService {
     private readonly orgService: OrgService,
     private readonly sequenceService: SequenceService,
     private readonly auditService: AuditService,
+    // Injected by Nest in every real module graph. Typed optional only so that pre-existing unit
+    // harnesses that build the service by hand keep compiling; adjustments require it (see
+    // requirePostingEngine).
+    private readonly postingEngineService?: PostingEngineService,
   ) {}
+
+  private requirePostingEngine(): PostingEngineService {
+    if (!this.postingEngineService) {
+      throw new Error(
+        'StockLedgerService requires PostingEngineService to mirror stock adjustments into the GL',
+      );
+    }
+    return this.postingEngineService;
+  }
 
   private async ensureAndLockBalance(
     tx: ErpTransaction,
@@ -213,10 +284,20 @@ export class StockLedgerService {
     );
   }
 
+  /**
+   * Records one stock movement under the (company, warehouse, item) balance row lock.
+   *
+   * Lock order (see docs/architecture/03 section 6): callers pre-lock every balance they touch
+   * through preLockBalances BEFORE taking any document / STKA / STKT / STKR counter and BEFORE
+   * the journal counter (postEntry / reverseEntry), which is always last.
+   *
+   * Returns null for skipped SERVICE items, otherwise the ledger row + `revaluationAmount`
+   * (see StockMovementEntry): the caller must add the matching GL line to its journal.
+   */
   async recordMovement(
     tx: ErpTransaction,
     input: RecordStockMovementInput,
-  ): Promise<typeof stockLedgerEntries.$inferSelect | null> {
+  ): Promise<StockMovementEntry | null> {
     const item = await this.masterDataService.getItemOrThrow(
       tx,
       input.companyId,
@@ -276,6 +357,14 @@ export class StockLedgerService {
     const dCurrentVal = toDecimal(locked.total_value);
     const dNewQty = dCurrentQty.plus(dBaseDelta);
 
+    // Reversing a receipt that has since been (partly) consumed would drive the position
+    // negative: reject with 409 regardless of allowNegativeStock (R2 M2).
+    if (input.isReversal && dBaseDelta.lt(0) && dNewQty.lt(0)) {
+      throw new ConflictException(
+        `Cannot reverse receipt of item '${item.sku}' in warehouse '${input.warehouseId}': it has been partially consumed (onHand=${roundQty(dCurrentQty)}, reversing=${roundQty(dBaseDelta.abs())})`,
+      );
+    }
+
     if (
       dNewQty.lt(0) &&
       !item.allowNegativeStock &&
@@ -291,6 +380,9 @@ export class StockLedgerService {
     let newQtyStr: string;
     let newAvgUnitCostStr: string;
     let newTotalValueStr: string;
+    // Inventory-value effect beyond the movement's own cost (true-up / absorbed residue); see
+    // StockMovementEntry.
+    let revaluation: DecimalValue = toDecimal(0);
 
     if (dBaseDelta.gt(0)) {
       const resolvedIncomingUnitCost =
@@ -303,7 +395,35 @@ export class StockLedgerService {
       const dInUnitCost = toDecimal(resolvedIncomingUnitCost);
       entryUnitCost = roundMoney(dInUnitCost);
 
-      if (input.exactTotalCost !== undefined) {
+      if (!input.isReversal && dCurrentQty.lt(0) && dNewQty.gte(0)) {
+        // Negative-stock recovery (R2 M4): the inflow takes the position from a shortfall back to
+        // >= 0. The shortfall units were issued at the carrying cost; the resulting value is
+        // re-priced to newQty x incoming unit cost (0 when the position is exactly flat). The
+        // difference is folded into this entry's totalCost (so sum(ledger) == balance still
+        // holds with a single, self-describing row) and surfaced as `revaluationAmount` for the
+        // owning document's journal (Dr/Cr COGS vs Inventory).
+        const dBaseTotal =
+          input.exactTotalCost !== undefined
+            ? toDecimal(roundMoney(input.exactTotalCost))
+            : toDecimal(roundMoney(dBaseDelta.mul(dInUnitCost)));
+        const dUnitForValue =
+          input.exactTotalCost !== undefined
+            ? dBaseTotal.div(dBaseDelta)
+            : dInUnitCost;
+        const dTargetValue = dNewQty.isZero()
+          ? toDecimal(0)
+          : toDecimal(roundMoney(dNewQty.mul(dUnitForValue)));
+        const dEntryTotal = toDecimal(
+          roundMoney(dTargetValue.minus(dCurrentVal)),
+        );
+        revaluation = dEntryTotal.minus(dBaseTotal);
+        entryTotalCost = roundMoney(dEntryTotal);
+        newQtyStr = roundQty(dNewQty);
+        newTotalValueStr = roundMoney(dTargetValue);
+        newAvgUnitCostStr = dNewQty.gt(0)
+          ? roundMoney(dTargetValue.div(dNewQty))
+          : '0.0000';
+      } else if (input.exactTotalCost !== undefined) {
         entryTotalCost = roundMoney(input.exactTotalCost);
         const dNewVal = dCurrentVal.plus(toDecimal(entryTotalCost));
         newQtyStr = roundQty(dNewQty);
@@ -333,6 +453,15 @@ export class StockLedgerService {
             ? roundMoney(dNewVal.div(dNewQty))
             : entryUnitCost;
       }
+
+      // Never leave negative value behind non-negative stock. Ordinary inflows recovering from a
+      // shortfall are re-priced above (true-up); what can still reach this guard is a reversal
+      // inflow, whose journal is an exact mirror and cannot carry a correction.
+      if (dNewQty.gte(0) && toDecimal(newTotalValueStr).lt(0)) {
+        throw new UnprocessableEntityException(
+          `Stock movement for item '${item.sku}' would leave a negative valuation (${newTotalValueStr}) on a non-negative quantity; post a cost adjustment first`,
+        );
+      }
     } else {
       const dOutQty = dBaseDelta.abs();
       const dCostPerUnit =
@@ -342,16 +471,50 @@ export class StockLedgerService {
 
       entryUnitCost = roundMoney(dCostPerUnit);
 
-      if (dNewQty.isZero()) {
-        entryTotalCost = roundMoney(dCurrentVal.abs());
+      if (input.exactTotalCost !== undefined) {
+        // Reversal of a receipt: take back exactly what the receipt added.
+        entryTotalCost = roundMoney(input.exactTotalCost);
+        let dNewVal = dCurrentVal.minus(toDecimal(entryTotalCost));
+        if (input.isReversal) {
+          if (
+            dNewQty.isZero() &&
+            !dNewVal.isZero() &&
+            dNewVal.abs().lte(toDecimal(STOCK_REVERSAL_RESIDUE_TOLERANCE))
+          ) {
+            // Rounding residue (R2 m9): quantity is exactly flat and what is left is within
+            // the absorption tolerance. Take the residue out with the reversal (its totalCost
+            // grows/shrinks by it) and report it so the contra journal carries the matching
+            // Inventory / Inventory Adjustment correction.
+            revaluation = dNewVal.negated();
+            entryTotalCost = roundMoney(
+              toDecimal(entryTotalCost).plus(dNewVal),
+            );
+            dNewVal = toDecimal(0);
+          } else if (
+            dNewVal.lt(0) ||
+            (dNewQty.isZero() && !dNewVal.isZero())
+          ) {
+            throw new ConflictException(
+              `Cannot reverse receipt of item '${item.sku}' in warehouse '${input.warehouseId}': it has been partially consumed (resulting value ${roundMoney(dNewVal)} for quantity ${roundQty(dNewQty)})`,
+            );
+          }
+        }
+        newQtyStr = roundQty(dNewQty);
+        newTotalValueStr = roundMoney(dNewVal);
+        newAvgUnitCostStr = dNewQty.isZero()
+          ? '0.0000'
+          : dNewQty.gt(0) && dNewVal.gte(0)
+            ? roundMoney(dNewVal.div(dNewQty))
+            : entryUnitCost;
+      } else if (dNewQty.isZero()) {
+        // Depletion: take out whatever value is left (signed, so the ledger sum always equals
+        // the balance and a sign flip can never be introduced).
+        entryTotalCost = roundMoney(dCurrentVal);
         newQtyStr = '0.000000';
         newTotalValueStr = '0.0000';
         newAvgUnitCostStr = '0.0000';
       } else {
-        entryTotalCost =
-          input.exactTotalCost !== undefined
-            ? roundMoney(input.exactTotalCost)
-            : roundMoney(dOutQty.mul(dCostPerUnit));
+        entryTotalCost = roundMoney(dOutQty.mul(dCostPerUnit));
         const dNewVal = dCurrentVal.minus(toDecimal(entryTotalCost));
         newQtyStr = roundQty(dNewQty);
         newTotalValueStr = roundMoney(dNewVal);
@@ -400,7 +563,7 @@ export class StockLedgerService {
       throw new Error('Failed to insert stock ledger entry');
     }
 
-    return entry;
+    return { ...entry, revaluationAmount: roundMoney(revaluation) };
   }
 
   async reverseVoucher(tx: ErpTransaction, params: ReverseStockVoucherInput) {
@@ -456,21 +619,24 @@ export class StockLedgerService {
       );
     }
 
-    const reversalDate = params.postingDate ?? originalEntries[0]!.postingDate;
+    const originalPostingDate = originalEntries[0]!.postingDate;
+    const reversalDate = params.postingDate ?? originalPostingDate;
+    if (reversalDate < originalPostingDate) {
+      throw new UnprocessableEntityException(
+        `Reversal date ${reversalDate} cannot precede the original posting date ${originalPostingDate} of stock voucher ${params.voucherType}/${params.voucherId}`,
+      );
+    }
     await this.orgService.requireOpenFiscalPeriod(
       tx,
       params.companyId,
       reversalDate,
     );
 
-    const reversalVoucherId = randomUUID();
-    const { formattedNumber } = await this.sequenceService.nextValue(tx, {
-      companyId: params.companyId,
-      branchId: originalEntries[0]!.branchId,
-      docType: params.voucherType,
-      date: reversalDate,
-    });
-
+    // Lock order (docs/architecture/03 section 6): source/parent docs (taken by the caller) ->
+    // fiscal period FOR SHARE (above) -> stock balances (sorted) -> STKR counter -> journal
+    // counter LAST. The stock side therefore runs BEFORE the journal reversal: document
+    // reversals call this first and reverse their own journal afterwards, and a stand-alone
+    // adjustment/transfer reversal reverses its journal at the very end of this method.
     await this.preLockBalances(
       tx,
       params.companyId,
@@ -497,7 +663,23 @@ export class StockLedgerService {
       );
     }
 
-    const reversalEntries: Array<typeof stockLedgerEntries.$inferSelect> = [];
+    // Reversal vouchers live in their own gapless series (STKR) so they never consume the
+    // number range of the document they undo (R2 M1); provisioned on demand for the year (M7).
+    const reversalVoucherId = randomUUID();
+    await this.sequenceService.ensureSequenceForDate(tx, {
+      companyId: params.companyId,
+      branchId: originalEntries[0]!.branchId,
+      docType: STOCK_REVERSAL_DOC_TYPE,
+      date: reversalDate,
+    });
+    const { formattedNumber } = await this.sequenceService.nextValue(tx, {
+      companyId: params.companyId,
+      branchId: originalEntries[0]!.branchId,
+      docType: STOCK_REVERSAL_DOC_TYPE,
+      date: reversalDate,
+    });
+
+    const reversalEntries: StockMovementEntry[] = [];
     for (const orig of originalEntries) {
       const dOrigQty = toDecimal(orig.qtyDelta);
       const dNegQty = dOrigQty.negated();
@@ -524,6 +706,57 @@ export class StockLedgerService {
       }
     }
 
+    // Rounding residue absorbed by the reversal entries (R2 m9) must also leave the GL: the
+    // contra journal mirrors the original entry, so the residue travels as correction lines
+    // (Dr/Cr Inventory vs Inventory Adjustment).
+    const journalAdjustmentLines = await this.buildValueJournalLines(
+      tx,
+      params.companyId,
+      {
+        description: `Reversal rounding residue ${formattedNumber}`,
+        entries: reversalEntries,
+        mode: 'REVALUATION_ONLY',
+        revalOffset: 'INVENTORY_ADJ',
+      },
+    );
+
+    // A stand-alone adjustment / transfer owns a GL entry: undo it in the same transaction so
+    // ledger and stock never diverge (R2 B3). Other voucher types are mirrored by their owning
+    // document, which reverses its own journal (passing `journalAdjustmentLines` along).
+    let contraJournalEntryId: string | null = null;
+    if (
+      params.voucherType === STOCK_ADJUSTMENT_VOUCHER ||
+      params.voucherType === STOCK_TRANSFER_VOUCHER
+    ) {
+      const [voucherJe] = await tx
+        .select({ id: journalEntries.id, status: journalEntries.status })
+        .from(journalEntries)
+        .where(
+          and(
+            eq(journalEntries.companyId, params.companyId),
+            eq(journalEntries.sourceDocType, params.voucherType),
+            eq(journalEntries.sourceDocId, params.voucherId),
+            isNull(journalEntries.reversalOfEntryId),
+          ),
+        )
+        .limit(1);
+      if (voucherJe && voucherJe.status === 'POSTED') {
+        const contra = await this.requirePostingEngine().reverseEntry(tx, {
+          companyId: params.companyId,
+          entryId: voucherJe.id,
+          actorUserId: params.actorUserId,
+          postingDate: reversalDate,
+          reason: params.reason,
+          correlationId: params.correlationId ?? null,
+          ipAddress: params.ipAddress ?? null,
+          ...(journalAdjustmentLines.length > 0
+            ? { extraLines: journalAdjustmentLines }
+            : {}),
+        });
+        contraJournalEntryId = contra.id;
+      }
+    }
+
     await this.auditService.log(tx, {
       companyId: params.companyId,
       branchId: originalEntries[0]!.branchId,
@@ -537,6 +770,7 @@ export class StockLedgerService {
         reversalVoucherNumber: formattedNumber,
         reason: params.reason ?? null,
         entryCount: reversalEntries.length,
+        contraJournalEntryId,
       },
       correlationId: params.correlationId ?? null,
       ipAddress: params.ipAddress ?? null,
@@ -548,7 +782,181 @@ export class StockLedgerService {
       voucherType: params.voucherType,
       voucherNumber: formattedNumber,
       entries: reversalEntries,
+      contraJournalEntryId,
+      /**
+       * Correction lines the OWNING document must append to its own contra journal
+       * (reverseEntry `extraLines`); empty unless a rounding residue was absorbed (R2 m9).
+       * Already applied when this method reversed the journal itself (adjustment/transfer).
+       */
+      journalAdjustmentLines,
     };
+  }
+
+  /**
+   * Turns stock value movements into GL lines (debit positive / credit negative per account):
+   *  - 'ADJUSTMENT'      : Inventory (per item category) for the full signed totalCost, the
+   *                        movement's own cost offset to Inventory Adjustment, and any
+   *                        `revaluationAmount` offset to `revalOffset`.
+   *  - 'REVALUATION_ONLY': only the `revaluationAmount` of each entry (Inventory vs
+   *                        `revalOffset`); entries without one contribute nothing.
+   * `revalOffset` is COGS for negative-stock true-ups (the shortfall was costed through COGS)
+   * and INVENTORY_ADJ for absorbed reversal residue. Returns [] when nothing nets to a line.
+   */
+  async buildValueJournalLines(
+    tx: ErpTransaction,
+    companyId: string,
+    params: {
+      description: string;
+      entries: ReadonlyArray<{
+        itemId: string;
+        qtyDelta: string;
+        totalCost: string;
+        revaluationAmount?: string;
+      }>;
+      mode: 'ADJUSTMENT' | 'REVALUATION_ONLY';
+      revalOffset: 'COGS' | 'INVENTORY_ADJ';
+    },
+  ): Promise<StockValueJournalLine[]> {
+    const relevant = params.entries.filter(
+      (e) =>
+        params.mode === 'ADJUSTMENT' ||
+        !toDecimal(revaluationOf(e)).isZero(),
+    );
+    if (relevant.length === 0) {
+      return [];
+    }
+
+    const companyAccounts = await tx
+      .select({
+        id: accounts.id,
+        code: accounts.code,
+        subType: accounts.subType,
+      })
+      .from(accounts)
+      .where(
+        and(
+          eq(accounts.companyId, companyId),
+          eq(accounts.isActive, true),
+          eq(accounts.isGroup, false),
+        ),
+      );
+    const resolveAccount = (opts: {
+      preferredAccountId?: string | null;
+      subType: string;
+      fallbackCode: string;
+      label: string;
+    }): string => {
+      const preferred = opts.preferredAccountId
+        ? companyAccounts.find((a) => a.id === opts.preferredAccountId)
+        : undefined;
+      const match =
+        preferred ??
+        companyAccounts.find((a) => a.subType === opts.subType) ??
+        companyAccounts.find((a) => a.code === opts.fallbackCode);
+      if (!match) {
+        throw new UnprocessableEntityException(
+          `No active leaf GL account found for ${opts.label}`,
+        );
+      }
+      return match.id;
+    };
+
+    // signed (debit positive) amount per account, in first-seen order: inventory accounts first
+    const net = new Map<string, { amount: DecimalValue; description: string }>();
+    const add = (accountId: string, amount: DecimalValue, description: string) => {
+      const prev = net.get(accountId);
+      net.set(accountId, {
+        amount: toDecimal(prev?.amount ?? 0).plus(amount),
+        description: prev?.description ?? description,
+      });
+    };
+    const offsets: Array<{
+      accountId: string;
+      amount: DecimalValue;
+      description: string;
+    }> = [];
+
+    for (const entry of relevant) {
+      const item = await this.masterDataService.getItemOrThrow(
+        tx,
+        companyId,
+        entry.itemId,
+      );
+      const catAccounts = await this.masterDataService.getCategoryAccounts(
+        tx,
+        companyId,
+        item.categoryId,
+      );
+      const inventoryAccountId = resolveAccount({
+        preferredAccountId: catAccounts.inventoryAccountId,
+        subType: 'INVENTORY',
+        fallbackCode: '1130',
+        label: 'Inventory',
+      });
+      const dReval = toDecimal(revaluationOf(entry));
+      const dSigned = toDecimal(entry.qtyDelta).gt(0)
+        ? toDecimal(entry.totalCost)
+        : toDecimal(entry.totalCost).negated();
+      const dInventoryEffect =
+        params.mode === 'ADJUSTMENT' ? dSigned : dReval;
+      if (!dInventoryEffect.isZero()) {
+        add(inventoryAccountId, dInventoryEffect, params.description);
+      }
+      if (params.mode === 'ADJUSTMENT') {
+        const dBase = dSigned.minus(dReval);
+        if (!dBase.isZero()) {
+          offsets.push({
+            accountId: resolveAccount({
+              subType: 'INVENTORY_ADJ',
+              fallbackCode: '5120',
+              label: 'Inventory Adjustment',
+            }),
+            amount: dBase.negated(),
+            description: params.description,
+          });
+        }
+      }
+      if (!dReval.isZero()) {
+        offsets.push({
+          accountId:
+            params.revalOffset === 'COGS'
+              ? resolveAccount({
+                  preferredAccountId: catAccounts.cogsAccountId,
+                  subType: 'COGS',
+                  fallbackCode: '5110',
+                  label: 'COGS',
+                })
+              : resolveAccount({
+                  subType: 'INVENTORY_ADJ',
+                  fallbackCode: '5120',
+                  label: 'Inventory Adjustment',
+                }),
+          amount: dReval.negated(),
+          description:
+            params.revalOffset === 'COGS'
+              ? `${params.description} (negative-stock cost true-up)`
+              : params.description,
+        });
+      }
+    }
+    for (const o of offsets) {
+      add(o.accountId, o.amount, o.description);
+    }
+
+    const lines: StockValueJournalLine[] = [];
+    for (const [accountId, { amount, description }] of net) {
+      const dNet = toDecimal(amount);
+      if (dNet.isZero()) {
+        continue;
+      }
+      lines.push({
+        accountId,
+        description,
+        debit: dNet.gt(0) ? roundMoney(dNet) : '0.0000',
+        credit: dNet.lt(0) ? roundMoney(dNet.abs()) : '0.0000',
+      });
+    }
+    return lines;
   }
 
   // =========================================================================
@@ -698,14 +1106,7 @@ export class StockLedgerService {
         dto.postingDate,
       );
 
-      const voucherId = randomUUID();
-      const { formattedNumber } = await this.sequenceService.nextValue(tx, {
-        companyId: ctx.companyId,
-        branchId,
-        docType: 'STKA',
-        date: dto.postingDate,
-      });
-
+      // Lock order: balances (sorted) -> STKA counter -> journal counter (last).
       await this.preLockBalances(
         tx,
         ctx.companyId,
@@ -715,11 +1116,25 @@ export class StockLedgerService {
         })),
       );
 
+      const voucherId = randomUUID();
+      await this.sequenceService.ensureSequenceForDate(tx, {
+        companyId: ctx.companyId,
+        branchId,
+        docType: 'STKA',
+        date: dto.postingDate,
+      });
+      const { formattedNumber } = await this.sequenceService.nextValue(tx, {
+        companyId: ctx.companyId,
+        branchId,
+        docType: 'STKA',
+        date: dto.postingDate,
+      });
+
       const sortedLines = [...dto.lines].sort((a, b) =>
         a.itemId.localeCompare(b.itemId),
       );
 
-      const entries: Array<typeof stockLedgerEntries.$inferSelect> = [];
+      const entries: StockMovementEntry[] = [];
       for (const line of sortedLines) {
         const entry = await this.recordMovement(tx, {
           companyId: ctx.companyId,
@@ -727,7 +1142,7 @@ export class StockLedgerService {
           warehouseId: warehouse.id,
           itemId: line.itemId,
           uomId: line.uomId,
-          voucherType: 'STOCK_ADJUSTMENT',
+          voucherType: STOCK_ADJUSTMENT_VOUCHER,
           voucherId,
           voucherNumber: formattedNumber,
           postingDate: dto.postingDate,
@@ -741,6 +1156,15 @@ export class StockLedgerService {
         }
       }
 
+      const journalEntry = await this.postAdjustmentJournal(tx, ctx, {
+        branchId,
+        voucherId,
+        voucherNumber: formattedNumber,
+        postingDate: dto.postingDate,
+        reason: dto.reason,
+        entries,
+      });
+
       await this.auditService.log(tx, {
         companyId: ctx.companyId,
         branchId,
@@ -753,6 +1177,7 @@ export class StockLedgerService {
           warehouseId: warehouse.id,
           reason: dto.reason,
           entryCount: entries.length,
+          journalEntryId: journalEntry?.id ?? null,
         },
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress ?? null,
@@ -760,13 +1185,71 @@ export class StockLedgerService {
 
       return {
         voucherId,
-        voucherType: 'STOCK_ADJUSTMENT',
+        voucherType: STOCK_ADJUSTMENT_VOUCHER,
         voucherNumber: formattedNumber,
         entries,
+        journalEntryId: journalEntry?.id ?? null,
+        journalEntryNumber: journalEntry?.entryNumber ?? null,
       };
     });
   }
 
+  /**
+   * Mirrors a stock adjustment into the GL (R2 B3): Dr Inventory / Cr Inventory Adjustment for a
+   * net gain, the reverse for a net loss, amount = sum of the entries' signed total cost. Each
+   * item's inventory account comes from its category (fallback: INVENTORY sub-type / 1130);
+   * the offset is the INVENTORY_ADJ account (fallback 5120). Returns null when the adjustment
+   * carries no value (nothing to post).
+   */
+  private async postAdjustmentJournal(
+    tx: ErpTransaction,
+    ctx: RequestContextData,
+    params: {
+      branchId: string;
+      voucherId: string;
+      voucherNumber: string;
+      postingDate: string;
+      reason: string;
+      entries: ReadonlyArray<StockMovementEntry>;
+    },
+  ) {
+    // Net gain: Dr Inventory / Cr Inventory Adjustment; net loss: the reverse. A negative-stock
+    // recovery true-up inside a positive line (revaluationAmount, R2 M4) is offset to COGS, not
+    // to the adjustment account, because the shortfall was originally costed through COGS.
+    const lines = await this.buildValueJournalLines(tx, ctx.companyId, {
+      description: `Stock adjustment ${params.voucherNumber}`,
+      entries: params.entries,
+      mode: 'ADJUSTMENT',
+      revalOffset: 'COGS',
+    });
+
+    if (lines.length < 2) {
+      return null;
+    }
+
+    return this.requirePostingEngine().postEntry(tx, {
+      companyId: ctx.companyId,
+      branchId: params.branchId,
+      postingDate: params.postingDate,
+      sourceModule: STOCK_ADJUSTMENT_JE_SOURCE_MODULE,
+      sourceDocType: STOCK_ADJUSTMENT_VOUCHER,
+      sourceDocId: params.voucherId,
+      sourceDocNumber: params.voucherNumber,
+      memo: `Stock adjustment ${params.voucherNumber}: ${params.reason}`,
+      postedByUserId: ctx.userId,
+      correlationId: ctx.correlationId,
+      ipAddress: ctx.ipAddress ?? null,
+      lines,
+    });
+  }
+
+  /**
+   * Transfers carry no GL entry in the normal case: the value moves between warehouses of the
+   * same company, and an item's inventory account comes from its category, not from the
+   * warehouse, so the Inventory control balance is unchanged (R2 B3 / docs/architecture/03
+   * section 4). The one exception is the negative-stock true-up at the receiving location (see
+   * recordMovement), which posts a Dr/Cr Inventory vs COGS entry.
+   */
   async createTransfer(ctx: RequestContextData, dto: StockTransferDto) {
     if (dto.fromWarehouseId === dto.toWarehouseId) {
       throw new UnprocessableEntityException(
@@ -800,14 +1283,7 @@ export class StockLedgerService {
         dto.postingDate,
       );
 
-      const voucherId = randomUUID();
-      const { formattedNumber } = await this.sequenceService.nextValue(tx, {
-        companyId: ctx.companyId,
-        branchId: sequenceBranchId,
-        docType: 'STKT',
-        date: dto.postingDate,
-      });
-
+      // Lock order: balances (sorted) -> STKT counter -> journal counter (last).
       const lockPairs: Array<{ warehouseId: string; itemId: string }> = [];
       for (const line of dto.lines) {
         lockPairs.push({ warehouseId: fromWh.id, itemId: line.itemId });
@@ -815,11 +1291,25 @@ export class StockLedgerService {
       }
       await this.preLockBalances(tx, ctx.companyId, lockPairs);
 
+      const voucherId = randomUUID();
+      await this.sequenceService.ensureSequenceForDate(tx, {
+        companyId: ctx.companyId,
+        branchId: sequenceBranchId,
+        docType: 'STKT',
+        date: dto.postingDate,
+      });
+      const { formattedNumber } = await this.sequenceService.nextValue(tx, {
+        companyId: ctx.companyId,
+        branchId: sequenceBranchId,
+        docType: 'STKT',
+        date: dto.postingDate,
+      });
+
       const sortedLines = [...dto.lines].sort((a, b) =>
         a.itemId.localeCompare(b.itemId),
       );
 
-      const entries: Array<typeof stockLedgerEntries.$inferSelect> = [];
+      const entries: StockMovementEntry[] = [];
       for (const line of sortedLines) {
         const dNegQty = toDecimal(line.qty).negated();
         const outEntry = await this.recordMovement(tx, {
@@ -828,7 +1318,7 @@ export class StockLedgerService {
           warehouseId: fromWh.id,
           itemId: line.itemId,
           uomId: line.uomId,
-          voucherType: 'STOCK_TRANSFER',
+          voucherType: STOCK_TRANSFER_VOUCHER,
           voucherId,
           voucherNumber: formattedNumber,
           postingDate: dto.postingDate,
@@ -847,7 +1337,7 @@ export class StockLedgerService {
           branchId: toWh.branchId,
           warehouseId: toWh.id,
           itemId: line.itemId,
-          voucherType: 'STOCK_TRANSFER',
+          voucherType: STOCK_TRANSFER_VOUCHER,
           voucherId,
           voucherNumber: formattedNumber,
           postingDate: dto.postingDate,
@@ -862,6 +1352,33 @@ export class StockLedgerService {
         }
       }
 
+      // A transfer is value-neutral for the Inventory control account EXCEPT when the receiving
+      // location recovers from a negative position (R2 M4 true-up): then the re-pricing needs the
+      // matching Dr/Cr Inventory vs COGS entry.
+      const revalLines = await this.buildValueJournalLines(tx, ctx.companyId, {
+        description: `Stock transfer ${formattedNumber}`,
+        entries,
+        mode: 'REVALUATION_ONLY',
+        revalOffset: 'COGS',
+      });
+      const journalEntry =
+        revalLines.length >= 2
+          ? await this.requirePostingEngine().postEntry(tx, {
+              companyId: ctx.companyId,
+              branchId: sequenceBranchId,
+              postingDate: dto.postingDate,
+              sourceModule: STOCK_ADJUSTMENT_JE_SOURCE_MODULE,
+              sourceDocType: STOCK_TRANSFER_VOUCHER,
+              sourceDocId: voucherId,
+              sourceDocNumber: formattedNumber,
+              memo: `Stock transfer ${formattedNumber}: negative-stock cost true-up`,
+              postedByUserId: ctx.userId,
+              correlationId: ctx.correlationId,
+              ipAddress: ctx.ipAddress ?? null,
+              lines: revalLines,
+            })
+          : null;
+
       await this.auditService.log(tx, {
         companyId: ctx.companyId,
         branchId: sequenceBranchId,
@@ -875,6 +1392,7 @@ export class StockLedgerService {
           toWarehouseId: toWh.id,
           notes: dto.notes ?? null,
           entryCount: entries.length,
+          journalEntryId: journalEntry?.id ?? null,
         },
         correlationId: ctx.correlationId,
         ipAddress: ctx.ipAddress ?? null,
@@ -882,9 +1400,10 @@ export class StockLedgerService {
 
       return {
         voucherId,
-        voucherType: 'STOCK_TRANSFER',
+        voucherType: STOCK_TRANSFER_VOUCHER,
         voucherNumber: formattedNumber,
         entries,
+        journalEntryId: journalEntry?.id ?? null,
       };
     });
   }
@@ -895,6 +1414,19 @@ export class StockLedgerService {
     voucherId: string,
     dto: ReverseStockVoucherDto,
   ) {
+    // Only stand-alone stock vouchers may be reversed through this endpoint. Vouchers owned by a
+    // sales/purchasing/vertical document (DN, SINV, GRN, BILL, SCN, BDN, JOB, ...) must be
+    // reversed via that document: reversing only their stock leg desynchronises the document,
+    // its journal and the paid/credited amounts (R2 B2a).
+    const canonicalVoucherType =
+      GENERIC_REVERSIBLE_VOUCHERS[voucherType.trim().toUpperCase()];
+    if (!canonicalVoucherType) {
+      throw new ConflictException(
+        `Stock voucher type '${voucherType}' is owned by its source document; reverse it via that document (only ${STOCK_ADJUSTMENT_VOUCHER} and ${STOCK_TRANSFER_VOUCHER} vouchers can be reversed here)`,
+      );
+    }
+    voucherType = canonicalVoucherType;
+
     const existingEntries = await this.db
       .select({ branchId: stockLedgerEntries.branchId })
       .from(stockLedgerEntries)

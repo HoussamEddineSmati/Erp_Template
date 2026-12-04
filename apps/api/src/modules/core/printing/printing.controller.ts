@@ -14,6 +14,7 @@ import {
   CORE_PERMISSIONS,
   DOCUMENT_STATUSES,
   localeSchema,
+  MAX_DOCUMENT_LINES,
   uuidSchema,
 } from '@erp/shared';
 import { z } from 'zod';
@@ -65,7 +66,7 @@ const printPreviewSchema = z.object({
   totalWithVat: zatcaFieldMaxBytes(255),
   status: z.enum(DOCUMENT_STATUSES).optional(),
   notes: z.string().max(2000).optional(),
-  lines: z.array(printLineSchema).optional(),
+  lines: z.array(printLineSchema).max(MAX_DOCUMENT_LINES).optional(),
 });
 
 const printSalesQuerySchema = z.object({

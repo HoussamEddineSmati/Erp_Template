@@ -69,7 +69,7 @@ describe('Tier 3 Pairwise (06): IAM × ScopeGuard × Org Multi-Branch × Immutab
     it('enforces ScopeGuard & PermissionsGuard for branch-scoped jeddah@erp.local attempting RYD branch escalation or IAM role mutation', async () => {
       const adminClient = new ErpApiClient();
       assertStatus(
-        await adminClient.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await adminClient.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login to resolve RYD branch',
       );
@@ -80,7 +80,7 @@ describe('Tier 3 Pairwise (06): IAM × ScopeGuard × Org Multi-Branch × Immutab
       expect(rydBranch).toBeDefined();
 
       const jedClient = new ErpApiClient();
-      const jedLogin = await jedClient.login('jeddah@erp.local', SEEDED_ADMIN_CREDENTIALS.password);
+      const jedLogin = await jedClient.loginCached('jeddah@erp.local', SEEDED_ADMIN_CREDENTIALS.password);
       assertStatus(jedLogin, [200, 201], 'jeddah@erp.local login');
 
       const roleAttempt = await jedClient.post('/iam/roles', {
@@ -142,7 +142,7 @@ describe('Tier 3 Pairwise (06): IAM × ScopeGuard × Org Multi-Branch × Immutab
       const seed = await loadDatabaseModule<SeedModule>('seed');
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

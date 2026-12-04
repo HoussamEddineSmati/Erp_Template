@@ -84,7 +84,7 @@ describe('Tier 3 Pairwise (09): Attachments × Notifications × Workflow Approva
     it('links SHA-256 verified attachment to high-value Sales Invoice across SUBMIT -> APPROVE -> POST and triggers notification + audit log', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );
@@ -124,7 +124,7 @@ describe('Tier 3 Pairwise (09): Attachments × Notifications × Workflow Approva
 
       const finClient = new ErpApiClient();
       assertStatus(
-        await finClient.login('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
+        await finClient.loginCached('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Finance Manager login',
       );
@@ -156,7 +156,7 @@ describe('Tier 3 Pairwise (09): Attachments × Notifications × Workflow Approva
     it('preserves workflow REJECT review comment in audit trail and transitions unread notification to read', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );
@@ -178,7 +178,7 @@ describe('Tier 3 Pairwise (09): Attachments × Notifications × Workflow Approva
 
       const finClient = new ErpApiClient();
       assertStatus(
-        await finClient.login('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
+        await finClient.loginCached('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Finance Manager login',
       );

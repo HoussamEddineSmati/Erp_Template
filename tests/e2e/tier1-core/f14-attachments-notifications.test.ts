@@ -9,7 +9,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('uploads an attachment via self-hosted storage provider and persists metadata', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const entityId = crypto.randomUUID();
       const form = new FormData();
@@ -26,7 +26,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('downloads uploaded attachment bytes matching exact SHA-256 digest', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const text = `Exact byte verification ${Date.now()}`;
       const expectedSha = crypto.createHash('sha256').update(text).digest('hex');
@@ -48,7 +48,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('lists attachments scoped to (companyId, entityType, entityId)', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const entityId = crypto.randomUUID();
       const form = new FormData();
@@ -65,7 +65,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('creates and lists bilingual EN/AR in-app notifications for target user', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const me = unwrapData<{ id?: string; user?: { id: string } }>(await client.get('/auth/me'));
       const userId = me.id ?? me.user?.id;
@@ -87,7 +87,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('marks an unread notification as read (isRead = true)', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const me = unwrapData<{ id?: string; user?: { id: string } }>(await client.get('/auth/me'));
       const userId = me.id ?? me.user?.id;

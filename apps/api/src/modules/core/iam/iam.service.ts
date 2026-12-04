@@ -5,6 +5,7 @@ import {
   ForbiddenException,
   Inject,
   Injectable,
+  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -17,6 +18,8 @@ import {
   eq,
   inArray,
   isNull,
+  lte,
+  or,
   permissions,
   refreshTokens,
   rolePermissions,
@@ -42,9 +45,15 @@ import {
 } from '../../../common/db/drizzle.tokens';
 import {
   getJwtAccessSecret,
-} from '../../../common/guards/jwt-auth.guard';
+  getLockoutConfig,
+} from '../../../common/config/env';
 import { assertBranchAccess } from '../../../common/guards/scope.guard';
 import { AuditService } from '../audit/audit.service';
+import {
+  DUMMY_PASSWORD_HASH,
+  lockVetoesSuccess,
+  RESET_LOCKOUT_STATE,
+} from './login-lockout';
 
 export interface CreateUserCompatInput {
   companyId?: string;
@@ -120,6 +129,8 @@ function parseDurationMs(spec: string | undefined, fallbackMs: number): number {
 
 @Injectable()
 export class IamService {
+  private readonly logger = new Logger(IamService.name);
+
   constructor(
     @Inject(DRIZZLE_DB) private readonly db: ErpDatabase,
     private readonly jwtService: JwtService,
@@ -187,18 +198,53 @@ export class IamService {
     );
   }
 
+  /**
+   * Reserves one password attempt for `email` with a SINGLE conditional UPDATE ... RETURNING, BEFORE
+   * any bcrypt work: the row lock serialises parallel guesses, so at most `maxFailedAttempts`
+   * attempts per lock window can ever reach bcrypt. The counter is incremented (restarting at 1 after
+   * an expired lock) and `locked_until` is set when the limit is reached. The WHERE clause only
+   * matches existing, active, currently-unlocked accounts; no row means "unknown / inactive /
+   * locked", which the caller treats identically (dummy bcrypt + generic 401). The very same
+   * statement runs for unknown e-mails (it simply matches nothing), so timing does not depend on
+   * whether the account exists.
+   */
+  private async reserveLoginAttempt(email: string) {
+    const config = getLockoutConfig();
+    const lockSeconds = config.lockoutMs / 1000;
+    const nextCount = sql`(CASE WHEN ${users.lockedUntil} IS NOT NULL THEN 1 ELSE ${users.failedLoginCount} + 1 END)`;
+    const [row] = await this.db
+      .update(users)
+      .set({
+        failedLoginCount: nextCount,
+        lockedUntil: sql`(CASE WHEN ${nextCount} >= ${config.maxFailedAttempts}::int THEN now() + make_interval(secs => ${lockSeconds}::double precision) ELSE NULL END)`,
+      })
+      .where(
+        and(
+          eq(users.email, email),
+          eq(users.isActive, true),
+          or(isNull(users.lockedUntil), lte(users.lockedUntil, sql`now()`)),
+        ),
+      )
+      .returning();
+    if (row?.lockedUntil) {
+      this.logger.warn(
+        `Account ${row.id} locked until ${row.lockedUntil.toISOString()} after ${row.failedLoginCount} failed/in-flight logins`,
+      );
+    }
+    return row;
+  }
+
   async login(
     dto: LoginDto,
     meta?: { userAgent?: string; ipAddress?: string },
   ) {
     const normalizedEmail = dto.email.trim().toLowerCase();
-    const [user] = await this.db
-      .select()
-      .from(users)
-      .where(eq(users.email, normalizedEmail))
-      .limit(1);
+    const user = await this.reserveLoginAttempt(normalizedEmail);
 
-    if (!user || !user.isActive) {
+    // Every branch performs exactly one bcrypt comparison and throws the SAME generic 401, so neither
+    // timing nor the message reveals whether the e-mail exists, is inactive or is locked.
+    if (!user) {
+      await bcrypt.compare(dto.password, DUMMY_PASSWORD_HASH);
       throw new UnauthorizedException('Invalid email or password');
     }
 
@@ -207,6 +253,7 @@ export class IamService {
       user.passwordHash,
     );
     if (!passwordMatches) {
+      // The attempt was already counted by the reservation; nothing else to write.
       throw new UnauthorizedException('Invalid email or password');
     }
 
@@ -219,9 +266,36 @@ export class IamService {
     const expiresAt = new Date(Date.now() + refreshTtlMs);
 
     await withTransaction(this.db, async (tx) => {
+      // Re-check under a row lock: parallel wrong guesses may have locked (or an admin deactivated)
+      // the account while bcrypt was running. Refuse with the same generic 401 in that case.
+      const res = await tx.execute(
+        sql`SELECT is_active, locked_until FROM users WHERE id = ${user.id} FOR UPDATE`,
+      );
+      const current = extractRows<{
+        is_active: boolean | null;
+        locked_until: Date | string | null;
+      }>(res)[0];
+      const currentLock =
+        current?.locked_until === null || current?.locked_until === undefined
+          ? null
+          : new Date(current.locked_until);
+      if (
+        !current ||
+        current.is_active === false ||
+        lockVetoesSuccess(currentLock, user.lockedUntil ?? null)
+      ) {
+        throw new UnauthorizedException('Invalid email or password');
+      }
+
+      // A successful login resets the pre-incremented attempt (and any lock this attempt set).
       await tx
         .update(users)
-        .set({ lastLoginAt: new Date(), updatedAt: new Date() })
+        .set({
+          lastLoginAt: new Date(),
+          updatedAt: new Date(),
+          failedLoginCount: RESET_LOCKOUT_STATE.failedLoginCount,
+          lockedUntil: RESET_LOCKOUT_STATE.lockedUntil,
+        })
         .where(eq(users.id, user.id));
 
       await tx.insert(refreshTokens).values({
@@ -745,6 +819,13 @@ export class IamService {
             ? { preferredLocale: input.preferredLocale }
             : {}),
           ...(input.isActive !== undefined ? { isActive: input.isActive } : {}),
+          // (Re)activating an account is an explicit admin decision: it also clears any brute-force lock.
+          ...(input.isActive === true
+            ? {
+                failedLoginCount: RESET_LOCKOUT_STATE.failedLoginCount,
+                lockedUntil: RESET_LOCKOUT_STATE.lockedUntil,
+              }
+            : {}),
           updatedAt: new Date(),
         })
         .where(eq(users.id, existing.id))
@@ -801,6 +882,57 @@ export class IamService {
       });
 
       return updated;
+    });
+  }
+
+  /**
+   * Admin path to clear a brute-force lock (failed_login_count / locked_until) without waiting for
+   * it to expire. Same company/scope rules as {@link updateUser}; audited.
+   */
+  async unlockUser(ctx: RequestContextData, userId: string) {
+    const [existing] = await this.db
+      .select()
+      .from(users)
+      .where(and(eq(users.id, userId), eq(users.companyId, ctx.companyId)))
+      .limit(1);
+
+    if (!existing) {
+      throw new NotFoundException('User not found');
+    }
+    if (ctx.effectiveScope === 'OWN' && existing.id !== ctx.userId) {
+      throw new ForbiddenException('Cannot modify another user under OWN scope');
+    }
+    if (ctx.effectiveScope === 'BRANCH' || ctx.effectiveScope === 'OWN') {
+      assertBranchAccess(ctx, existing.defaultBranchId);
+    }
+
+    return withTransaction(this.db, async (tx) => {
+      await tx
+        .update(users)
+        .set({
+          failedLoginCount: RESET_LOCKOUT_STATE.failedLoginCount,
+          lockedUntil: RESET_LOCKOUT_STATE.lockedUntil,
+          updatedAt: new Date(),
+        })
+        .where(eq(users.id, existing.id));
+
+      await this.auditService.log(tx, {
+        companyId: ctx.companyId,
+        branchId: existing.defaultBranchId,
+        actorUserId: ctx.userId,
+        entityType: 'user',
+        entityId: existing.id,
+        action: 'UNLOCK',
+        beforeData: {
+          failedLoginCount: existing.failedLoginCount,
+          lockedUntil: existing.lockedUntil?.toISOString() ?? null,
+        },
+        afterData: { failedLoginCount: 0, lockedUntil: null },
+        correlationId: ctx.correlationId,
+        ipAddress: ctx.ipAddress ?? null,
+      });
+
+      return { id: existing.id, unlocked: true as const };
     });
   }
 

@@ -3,13 +3,20 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useRouter } from 'next/navigation';
 import type { DocumentAction } from '@erp/shared/document-lifecycle';
-import { roundMoney, toDecimal } from '@erp/shared/money';
 import { apiPatch, apiPost } from '@/lib/api-client';
 import { hasClientPermission } from '@/lib/auth';
 import {
   buildDocumentPayload,
   canPrintDocuments,
   documentActionPath,
+  documentOpenBalance,
+  hasCreditedAmount,
+  isBaseCurrency,
+  isNoteDocType,
+  itemsRestrictedToSource,
+  linesOutsideSource,
+  sourceCurrencyPatch,
+  BASE_CURRENCY_RATE,
   findDocType,
   isPrintableStatus,
   recordToFormState,
@@ -137,6 +144,34 @@ export function DocumentPageShellView({
     companies.data?.[0]?.baseCurrencyCode ??
     'SAR';
   const currencyCode = form.currencyCode || baseCurrency;
+  const baseKnown = (companies.data ?? []).length > 0;
+  const rateLocked = baseKnown && isBaseCurrency(currencyCode, baseCurrency);
+  const noteWithSource = cfg !== undefined && isNoteDocType(cfg.docType) && form.sourceDocumentId !== '';
+
+  const sourceQuery = useApiQuery<CommercialDocumentRecord>(
+    form.sourceDocumentId !== '' ? `/${domain}/documents/${form.sourceDocumentId}` : null,
+  );
+  const sourceDoc =
+    sourceQuery.data && sourceQuery.data.id === form.sourceDocumentId ? sourceQuery.data : null;
+  const restrictToSource =
+    cfg !== undefined && sourceDoc !== null && itemsRestrictedToSource(cfg.docType, sourceDoc.docType);
+  const gridItems = useMemo(() => {
+    if (!restrictToSource || !sourceDoc) {
+      return lookups.items;
+    }
+    const allowed = new Set((sourceDoc.lines ?? []).map((l) => l.itemId));
+    // Keep items already on a line visible so the select never shows a blank value.
+    for (const line of form.lines) {
+      if (line.itemId !== '') {
+        allowed.add(line.itemId);
+      }
+    }
+    return lookups.items.filter((it) => allowed.has(it.id));
+  }, [restrictToSource, sourceDoc, lookups.items, form.lines]);
+  const outsideSourceLines = useMemo(
+    () => (restrictToSource && sourceDoc ? linesOutsideSource(form.lines, sourceDoc.lines ?? []) : []),
+    [restrictToSource, sourceDoc, form.lines],
+  );
 
   const status = docQuery.data?.status;
   const readOnly = !isNew && status !== undefined && status !== 'DRAFT';
@@ -187,6 +222,7 @@ export function DocumentPageShellView({
       docType: cfg.docType,
       mode: isNew ? 'create' : 'update',
       sourceRequired: cfg.sourceRequired,
+      baseCurrency: baseKnown ? baseCurrency : undefined,
     });
     if (!built.ok) {
       setError(
@@ -264,9 +300,8 @@ export function DocumentPageShellView({
   const doc = docQuery.data;
   const showSupplierInvoiceNo = domain === 'purchasing' && (cfg.docType === 'BILL' || cfg.docType === 'DEBIT_NOTE');
   const outstanding =
-    doc && (doc.status === 'POSTED' || doc.status === 'REVERSED')
-      ? roundMoney(toDecimal(doc.grandTotal).minus(toDecimal(doc.paidAmount)))
-      : null;
+    doc && (doc.status === 'POSTED' || doc.status === 'REVERSED') ? documentOpenBalance(doc) : null;
+  const showCredited = !!doc && (doc.docType === 'INVOICE' || doc.docType === 'BILL') && hasCreditedAmount(doc);
   const partnerName = doc
     ? (() => {
         const p = lookups.partners.find((x) => x.id === doc.partnerId);
@@ -349,7 +384,14 @@ export function DocumentPageShellView({
                     partnerId={form.partnerId}
                     value={form.sourceDocumentId}
                     disabled={readOnly || busy}
-                    onChange={(sourceDocumentId) => patchForm({ sourceDocumentId })}
+                    onChange={(sourceDocumentId, source) =>
+                      patchForm({
+                        sourceDocumentId,
+                        ...(sourceDocumentId !== ''
+                          ? (sourceCurrencyPatch(cfg.docType, source, baseKnown ? baseCurrency : undefined) ?? {})
+                          : {}),
+                      })
+                    }
                   />
                 </Field>
               ) : null}
@@ -398,22 +440,42 @@ export function DocumentPageShellView({
                   maxLength={3}
                   value={form.currencyCode}
                   placeholder={baseCurrency}
-                  disabled={readOnly || busy}
-                  onChange={(e) => patchForm({ currencyCode: e.target.value.toUpperCase() })}
+                  disabled={readOnly || busy || noteWithSource}
+                  aria-describedby={noteWithSource ? 'doc-currency-hint' : undefined}
+                  onChange={(e) => {
+                    const next = e.target.value.toUpperCase();
+                    patchForm({
+                      currencyCode: next,
+                      ...(baseKnown && isBaseCurrency(next || baseCurrency, baseCurrency)
+                        ? { exchangeRate: BASE_CURRENCY_RATE }
+                        : {}),
+                    });
+                  }}
                   className={`${inputClass} text-start`}
                 />
+                {noteWithSource ? (
+                  <p id="doc-currency-hint" className="mt-1 text-xs text-erp-muted">
+                    {dict.pages.currencyLockedSource}
+                  </p>
+                ) : null}
               </Field>
               <Field id="doc-rate" label={dict.fields.exchangeRate}>
                 <input
                   id="doc-rate"
                   dir="ltr"
                   inputMode="decimal"
-                  value={form.exchangeRate}
+                  value={rateLocked ? BASE_CURRENCY_RATE : form.exchangeRate}
                   placeholder="1.000000"
-                  disabled={readOnly || busy}
+                  disabled={readOnly || busy || rateLocked || noteWithSource}
+                  aria-describedby={rateLocked ? 'doc-rate-hint' : undefined}
                   onChange={(e) => patchForm({ exchangeRate: e.target.value })}
                   className={`${inputClass} text-start`}
                 />
+                {rateLocked ? (
+                  <p id="doc-rate-hint" className="mt-1 text-xs text-erp-muted">
+                    {dict.pages.currencyLockedBase}
+                  </p>
+                ) : null}
               </Field>
               {showSupplierInvoiceNo ? (
                 <Field id="doc-supplier-inv" label={dict.pages.supplierInvoiceNo}>
@@ -440,6 +502,20 @@ export function DocumentPageShellView({
             </div>
           </section>
 
+          {outsideSourceLines.length > 0 ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+            >
+              {dict.pages.sourceLinesWarning}{' '}
+              <span dir="ltr" className="font-semibold">
+                {outsideSourceLines.join(', ')}
+              </span>
+            </div>
+          ) : restrictToSource && !readOnly ? (
+            <p className="text-xs text-erp-muted">{dict.pages.sourceItemsOnlyHint}</p>
+          ) : null}
+
           {lookups.loading && lookups.items.length === 0 ? (
             <LoadingBlock dict={dict} />
           ) : (
@@ -447,7 +523,7 @@ export function DocumentPageShellView({
               locale={locale}
               dict={dict}
               lines={form.lines}
-              items={lookups.items}
+              items={gridItems}
               uoms={lookups.uoms}
               taxRates={lookups.taxRates}
               currencyCode={currencyCode}
@@ -483,8 +559,20 @@ export function DocumentPageShellView({
                     <dt className="text-erp-muted">{dict.fields.paidAmount}</dt>
                     <dd className="tabular-nums">{formatMoneyOrDash(doc.paidAmount, locale, currencyCode)}</dd>
                   </div>
+                  {showCredited ? (
+                    <div className="flex justify-between gap-4">
+                      <dt className="text-erp-muted">{dict.fields.creditedAmount}</dt>
+                      <dd className="tabular-nums">
+                        {formatMoneyOrDash(doc.creditedAmount ?? '0', locale, currencyCode)}
+                      </dd>
+                    </div>
+                  ) : null}
                   <div className="flex justify-between gap-4">
-                    <dt className="text-erp-muted">{dict.pages.outstanding}</dt>
+                    <dt className="text-erp-muted">
+                      {doc.docType === 'INVOICE' || doc.docType === 'BILL'
+                        ? dict.pages.openBalance
+                        : dict.pages.outstanding}
+                    </dt>
                     <dd className="tabular-nums">{formatMoneyOrDash(outstanding, locale, currencyCode)}</dd>
                   </div>
                 </>

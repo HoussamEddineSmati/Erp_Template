@@ -8,7 +8,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('rejects unauthorized role attempting APPROVE with HTTP 403', async () => {
       const admin = new ErpApiClient();
-      await admin.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await admin.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const unprivEmail = `${runTag('clerk').toLowerCase()}@alnoor.erp.local`;
       const userRes = await admin.post('/iam/users', {
@@ -46,7 +46,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects illegal lifecycle jump DRAFT -> POSTED directly', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.post('/workflows/transition', {
         docType: 'SALES_INVOICE',
@@ -59,7 +59,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects any transition out of terminal REVERSED state', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.post('/workflows/transition', {
         docType: 'SALES_INVOICE',
@@ -72,7 +72,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects multi-step workflow premature approval before step 1 completes', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const roles = unwrapData<Array<{ id: string }>>(await client.get('/iam/roles'));
       const firstRole = roles[0];
@@ -103,7 +103,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects negative minAmount or empty docType in workflow definition', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const roles = unwrapData<Array<{ id: string }>>(await client.get('/iam/roles'));
       const res = await client.post('/workflows', {

@@ -7,6 +7,8 @@ import {
   startOfDayIso,
   CUSTOM_FIELD_ENTITY_TYPES,
   allocationTotals,
+  allocationsOverOpen,
+  hasOpenBalance,
   autoAllocate,
   buildJournalPayload,
   buildPaymentPayload,
@@ -92,6 +94,25 @@ describe('finance-admin helpers: exact decimal money', () => {
     expect(outstandingOf({ grandTotal: '100.0000', paidAmount: '100.0000' })).toBe('0.0000');
     expect(outstandingOf({ grandTotal: '100.0000', paidAmount: '120.0000' })).toBe('0.0000');
   });
+
+  it('subtracts creditedAmount from the open balance (missing = 0)', () => {
+    expect(outstandingOf({ grandTotal: '100.0000', paidAmount: '30.0000', creditedAmount: '20.1000' })).toBe('49.9000');
+    expect(outstandingOf({ grandTotal: '100.0000', paidAmount: '30.0000', creditedAmount: '0.0000' })).toBe('70.0000');
+    expect(outstandingOf({ grandTotal: '100.0000', paidAmount: '30.0000' })).toBe('70.0000');
+    expect(outstandingOf({ grandTotal: '100.0000', paidAmount: '30.0000', creditedAmount: null })).toBe('70.0000');
+    expect(outstandingOf({ grandTotal: '0.3000', paidAmount: '0.1000', creditedAmount: '0.2000' })).toBe('0.0000');
+    expect(outstandingOf({ grandTotal: '100.0000', paidAmount: '60.0000', creditedAmount: '50.0000' })).toBe('0.0000');
+  });
+
+  it('treats fully credited documents as closed and caps allocations at the open balance', () => {
+    const credited = { id: 'c', grandTotal: '100.0000', paidAmount: '0.0000', creditedAmount: '100.0000' };
+    const partial = { id: 'p', grandTotal: '100.0000', paidAmount: '10.0000', creditedAmount: '40.0000' };
+    expect(hasOpenBalance(credited)).toBe(false);
+    expect(hasOpenBalance(partial)).toBe(true);
+    expect(allocationsOverOpen({ c: '1', p: '50.0000' }, [credited, partial])).toEqual(['c']);
+    expect(allocationsOverOpen({ p: '50.0001' }, [partial])).toEqual(['p']);
+    expect(allocationsOverOpen({ p: '50' }, [partial])).toEqual([]);
+  });
 });
 
 describe('finance-admin helpers: journal balance', () => {
@@ -161,6 +182,14 @@ describe('finance-admin helpers: payments', () => {
     { id: 'd2', docNumber: 'INV-2', docType: 'INVOICE', status: 'POSTED', grandTotal: '50.0000', paidAmount: '0.0000' },
     { id: 'd3', docNumber: 'INV-3', docType: 'INVOICE', status: 'POSTED', grandTotal: '10.0000', paidAmount: '10.0000' },
   ];
+
+  it('auto-allocates against the credited-adjusted open balance', () => {
+    const withCredit: OpenDocument[] = [
+      { id: 'a', docNumber: 'A', docType: 'INVOICE', status: 'POSTED', grandTotal: '100.0000', paidAmount: '0.0000', creditedAmount: '100.0000' },
+      { id: 'b', docNumber: 'B', docType: 'INVOICE', status: 'POSTED', grandTotal: '100.0000', paidAmount: '10.0000', creditedAmount: '40.0000' },
+    ];
+    expect(autoAllocate('500', withCredit)).toEqual({ b: '50.0000' });
+  });
 
   it('auto-allocates greedily and exactly', () => {
     expect(autoAllocate('100.0000', docs)).toEqual({ d1: '70.0000', d2: '30.0000' });

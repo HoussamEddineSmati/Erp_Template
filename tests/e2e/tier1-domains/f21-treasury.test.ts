@@ -80,9 +80,53 @@ function extractList<T>(res: ApiResponse<unknown>): T[] {
 
 async function loginAs(email: string, password: string): Promise<ErpApiClient> {
   const client = new ErpApiClient();
-  const res = await client.login(email, password);
+  const res = await client.loginCached(email, password);
   assertStatus(res, [200, 201], `Login as ${email}`);
   return client;
+}
+
+const USD_BANK_CODE = 'BANK-USD-E2E';
+
+async function findBankAccountByCode(
+  client: ErpApiClient,
+  code: string,
+): Promise<BankCashAccountRecord | undefined> {
+  const list = extractList<BankCashAccountRecord>(
+    await client.get('/treasury/bank-cash-accounts?pageSize=200'),
+  );
+  return list.find((b) => b.code === code);
+}
+
+/** Idempotently returns a USD bank account on the seeded leaf bank GL account 1112. */
+async function ensureUsdBankAccount(client: ErpApiClient): Promise<BankCashAccountRecord> {
+  const existing = await findBankAccountByCode(client, USD_BANK_CODE);
+  if (existing) {
+    return existing;
+  }
+  const accounts = extractList<AccountRecord>(
+    await client.get('/accounting/accounts?pageSize=200'),
+  );
+  const bankGl = accounts.find((a) => a.code === '1112');
+  if (!bankGl) {
+    throw new Error('Seeded 1112 bank GL account missing');
+  }
+  const res = await client.post('/treasury/bank-cash-accounts', {
+    code: USD_BANK_CODE,
+    nameEn: 'USD Bank (E2E)',
+    nameAr: 'حساب بنكي بالدولار',
+    accountType: 'BANK',
+    glAccountId: bankGl.id,
+    currencyCode: 'USD',
+  });
+  if (res.status === 409) {
+    // Concurrent suite created it first.
+    const raced = await findBankAccountByCode(client, USD_BANK_CODE);
+    if (raced) {
+      return raced;
+    }
+  }
+  assertStatus(res, [200, 201], 'POST /treasury/bank-cash-accounts (USD)');
+  return unwrapData<BankCashAccountRecord>(res);
 }
 
 async function createPostedSalesInvoice(
@@ -334,19 +378,18 @@ describe.skipIf(!shouldRunLiveApi())(
       );
       const partners = extractList<PartnerRecord>(await client.get('/master-data/partners'));
       const customer = partners.find((p) => p.code === 'CUST-001');
-      const bankAccounts = extractList<BankCashAccountRecord>(
-        await client.get('/treasury/bank-cash-accounts'),
-      );
-      const bankRyd = bankAccounts.find((b) => b.code === 'BANK-RYD') ?? bankAccounts[0];
-      if (!customer || !bankRyd) {
-        throw new Error('Seeded CUST-001 / BANK-RYD missing');
+      if (!customer) {
+        throw new Error('Seeded CUST-001 missing');
       }
+      // Payment currency must equal the bank/cash account currency, so a USD receipt needs a
+      // USD bank account (created idempotently, linked to the seeded leaf bank GL 1112).
+      const bankUsd = await ensureUsdBankAccount(client);
 
       const pay = unwrapData<PaymentEntryRecord>(
         await client.post('/treasury/payments', {
           paymentType: 'RECEIPT',
           partnerId: customer.id,
-          bankCashAccountId: bankRyd.id,
+          bankCashAccountId: bankUsd.id,
           paymentDate: '2026-11-17',
           paymentMethod: 'BANK_TRANSFER',
           currencyCode: 'USD',

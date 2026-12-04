@@ -20,7 +20,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('renders English printable HTML document with dir="ltr" and zero external Google fonts', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.post('/printing/preview', {
         locale: 'en',
@@ -35,7 +35,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('renders Arabic printable HTML document with dir="rtl" and Arabic headings', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.post('/printing/preview', {
         locale: 'ar',
@@ -50,7 +50,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('embeds valid ZATCA TLV Base64 QR code inside printable output', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.post('/printing/preview', {
         locale: 'en',
@@ -64,7 +64,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('includes company/branch header and formatted document number in rendered output', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.post('/printing/preview', {
         locale: 'en',
@@ -79,7 +79,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('includes @media print styling rules for browser print-to-PDF readiness', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.post('/printing/preview', {
         locale: 'en',

@@ -8,7 +8,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-erp_dev_password}
       POSTGRES_DB: ${POSTGRES_DB:-erp_db}
     ports:
-      - '5432:5432'
+      # Bound to loopback only: never publish the database on all host interfaces.
+      - '127.0.0.1:${POSTGRES_PORT:-5432}:5432'
     volumes:
       - erp_pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -21,20 +22,31 @@ services:
     image: redis:7-alpine
     container_name: erp_redis
     restart: unless-stopped
-    command: ['redis-server', '--appendonly', 'yes']
+    # Redis is currently reserved (no runtime consumer yet) but still requires a password.
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-erp_dev_redis_password}
+    command:
+      [
+        'redis-server',
+        '--appendonly',
+        'yes',
+        '--requirepass',
+        '${REDIS_PASSWORD:-erp_dev_redis_password}',
+      ]
     ports:
-      - '6379:6379'
+      - '127.0.0.1:${REDIS_PORT:-6379}:6379'
     volumes:
       - erp_redis_data:/data
     healthcheck:
-      test: ['CMD', 'redis-cli', 'ping']
+      test: ['CMD-SHELL', 'redis-cli -a "$$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG']
       interval: 5s
       timeout: 5s
       retries: 10
 
   minio:
     profiles: ['storage']
-    image: minio/minio:latest
+    # Pinned release (never :latest). Override with MINIO_IMAGE if your registry mirrors another tag.
+    image: ${MINIO_IMAGE:-minio/minio:RELEASE.2025-04-22T22-12-26Z}
     container_name: erp_minio
     restart: unless-stopped
     environment:
@@ -42,8 +54,8 @@ services:
       MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-minioadmin}
     command: server /data --console-address ":9001"
     ports:
-      - '9000:9000'
-      - '9001:9001'
+      - '127.0.0.1:${MINIO_API_PORT:-9000}:9000'
+      - '127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001'
     volumes:
       - erp_minio_data:/data
     healthcheck:

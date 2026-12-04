@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   ConflictException,
+  ForbiddenException,
   Inject,
   Injectable,
   NotFoundException,
@@ -23,10 +24,11 @@ import {
   sql,
 } from '@erp/database';
 import {
-  type CreateJournalEntryDto,
+  CORE_PERMISSIONS,
   type DecimalValue,
   assertBalanced,
   convertCurrency,
+  hasPermission,
   roundMoney,
   roundRate,
   toDecimal,
@@ -47,9 +49,31 @@ import { CustomFieldsService } from '../../core/custom-fields/custom-fields.serv
 import { OrgService } from '../../core/org/org.service';
 import { SequenceService } from '../../core/sequences/sequences.service';
 import { AccountingConfigService } from './accounting-config.service';
-import type { ListJournalsQueryDto, ReverseJournalDto } from './accounting.dto';
+import type {
+  CreateManualJournalDto,
+  ListJournalsQueryDto,
+  ReverseJournalDto,
+} from './accounting.dto';
 
 type SqlCondition = NonNullable<Parameters<typeof and>[number]>;
+
+/** Provenance stamped on every journal created through POST /accounting/journals (R2 m1). */
+export const MANUAL_JOURNAL_SOURCE_MODULE = 'ACCOUNTING';
+export const MANUAL_JOURNAL_SOURCE_DOC_TYPE = 'MANUAL_JOURNAL';
+
+/**
+ * Control accounts whose balances are owned by sub-ledgers (AR/AP/Inventory/GRNI). Manual journals
+ * may only touch them with `accounting:journal:post_control` (R2 m1).
+ */
+export const CONTROL_ACCOUNT_SUB_TYPES: readonly string[] = [
+  'RECEIVABLE',
+  'PAYABLE',
+  'INVENTORY',
+  'GRNI',
+];
+
+/** numeric(19,4) holds < 1e15; anything larger must be a 422, not a database 22003. */
+const MAX_LEDGER_AMOUNT = toDecimal('999999999999999.9999');
 
 export interface PostJournalLineInput {
   accountId: string;
@@ -86,6 +110,20 @@ export interface ReverseJournalEntryInput {
   reason?: string;
   correlationId?: string | null;
   ipAddress?: string | null;
+  /**
+   * Extra base-currency lines appended to the contra entry (must balance among themselves).
+   * Used when the stock reversal absorbed a rounding residue into its cost (R2 m9), so the GL
+   * inventory account stays equal to the stock value: the contra mirrors the original entry
+   * plus this correction.
+   */
+  extraLines?: ReadonlyArray<ReverseExtraLineInput>;
+}
+
+export interface ReverseExtraLineInput {
+  accountId: string;
+  description?: string | null;
+  debit: DecimalValue;
+  credit: DecimalValue;
 }
 
 interface LockedJournalRow {
@@ -286,6 +324,30 @@ export class PostingEngineService {
       );
     }
 
+    // Gate 3b: numeric(19,4) overflow guard (document and base amounts, totals)
+    for (const line of convertedLines) {
+      for (const amount of [
+        line.debit,
+        line.credit,
+        line.baseDebit,
+        line.baseCredit,
+      ]) {
+        if (toDecimal(amount).gt(MAX_LEDGER_AMOUNT)) {
+          throw new UnprocessableEntityException(
+            `Line ${line.lineNo}: amount exceeds the maximum supported value (< 1,000,000,000,000,000)`,
+          );
+        }
+      }
+    }
+    if (
+      toDecimal(balance.totalDebit).gt(MAX_LEDGER_AMOUNT) ||
+      toDecimal(balance.totalCredit).gt(MAX_LEDGER_AMOUNT)
+    ) {
+      throw new UnprocessableEntityException(
+        'Journal entry total exceeds the maximum supported value (< 1,000,000,000,000,000)',
+      );
+    }
+
     // Gate 4: Open fiscal period enforcement
     const period = await this.orgService.requireOpenFiscalPeriod(
       tx,
@@ -379,6 +441,13 @@ export class PostingEngineService {
       );
 
     const jeId = randomUUID();
+    // Year rollover: provision the (branch, JE, year) counter before taking the gapless value.
+    await this.sequenceService.ensureSequenceForDate(tx, {
+      companyId: input.companyId,
+      branchId: resolvedBranchId,
+      docType: 'JE',
+      date: input.postingDate,
+    });
     const { formattedNumber } = await this.sequenceService.nextValue(tx, {
       companyId: input.companyId,
       branchId: resolvedBranchId,
@@ -494,6 +563,11 @@ export class PostingEngineService {
     }
 
     const reversalDate = params.postingDate ?? original.posting_date;
+    if (reversalDate < original.posting_date) {
+      throw new UnprocessableEntityException(
+        `Reversal date ${reversalDate} cannot precede the original posting date ${original.posting_date} of '${original.entry_number}'`,
+      );
+    }
     const period = await this.orgService.requireOpenFiscalPeriod(
       tx,
       params.companyId,
@@ -512,7 +586,49 @@ export class PostingEngineService {
       );
     }
 
+    // Extra (base-currency) correction lines: must be individually valid and balance among
+    // themselves so the contra stays balanced.
+    const extraLines = (params.extraLines ?? []).filter(
+      (l) => toDecimal(l.debit).gt(0) || toDecimal(l.credit).gt(0),
+    );
+    let extraDebit = toDecimal(0);
+    let extraCredit = toDecimal(0);
+    for (const l of extraLines) {
+      const d = toDecimal(l.debit);
+      const c = toDecimal(l.credit);
+      if (d.lt(0) || c.lt(0) || (d.gt(0) && c.gt(0))) {
+        throw new UnprocessableEntityException(
+          'Reversal correction lines must carry either a positive debit or a positive credit',
+        );
+      }
+      extraDebit = extraDebit.plus(d);
+      extraCredit = extraCredit.plus(c);
+    }
+    if (!extraDebit.equals(extraCredit)) {
+      throw new UnprocessableEntityException(
+        `Reversal correction lines are unbalanced: debit=${roundMoney(extraDebit)}, credit=${roundMoney(extraCredit)}`,
+      );
+    }
+    let baseCurrencyCode = '';
+    if (extraLines.length > 0) {
+      const [company] = await tx
+        .select({ baseCurrencyCode: companies.baseCurrencyCode })
+        .from(companies)
+        .where(eq(companies.id, params.companyId))
+        .limit(1);
+      if (!company) {
+        throw new NotFoundException(`Company '${params.companyId}' not found`);
+      }
+      baseCurrencyCode = company.baseCurrencyCode;
+    }
+
     const contraId = randomUUID();
+    await this.sequenceService.ensureSequenceForDate(tx, {
+      companyId: params.companyId,
+      branchId: original.branch_id,
+      docType: 'JE',
+      date: reversalDate,
+    });
     const { formattedNumber } = await this.sequenceService.nextValue(tx, {
       companyId: params.companyId,
       branchId: original.branch_id,
@@ -540,8 +656,12 @@ export class PostingEngineService {
         memo: reversalMemo,
         status: 'POSTED',
         reversalOfEntryId: original.id,
-        totalDebit: roundMoney(original.total_credit),
-        totalCredit: roundMoney(original.total_debit),
+        totalDebit: roundMoney(
+          toDecimal(original.total_credit).plus(extraDebit),
+        ),
+        totalCredit: roundMoney(
+          toDecimal(original.total_debit).plus(extraCredit),
+        ),
         customData: {},
         postedByUserId: params.actorUserId,
       })
@@ -553,8 +673,8 @@ export class PostingEngineService {
 
     const contraLines = await tx
       .insert(journalEntryLines)
-      .values(
-        originalLines.map((origLine, idx) => ({
+      .values([
+        ...originalLines.map((origLine, idx) => ({
           journalEntryId: contraEntry.id,
           lineNo: idx + 1,
           accountId: origLine.accountId,
@@ -570,7 +690,27 @@ export class PostingEngineService {
           baseDebit: origLine.baseCredit,
           baseCredit: origLine.baseDebit,
         })),
-      )
+        ...extraLines.map((l, idx) => {
+          const debit = roundMoney(l.debit);
+          const credit = roundMoney(l.credit);
+          return {
+            journalEntryId: contraEntry.id,
+            lineNo: originalLines.length + idx + 1,
+            accountId: l.accountId,
+            partnerId: null,
+            costCenterCode: null,
+            description:
+              l.description ??
+              `Reversal correction of ${original.entry_number}`,
+            currencyCode: baseCurrencyCode,
+            exchangeRate: '1.000000',
+            debit,
+            credit,
+            baseDebit: debit,
+            baseCredit: credit,
+          };
+        }),
+      ])
       .returning();
 
     // Update ONLY status & reversedByEntryId on original entry (append-only invariant)
@@ -720,7 +860,7 @@ export class PostingEngineService {
 
   async createManualJournal(
     ctx: RequestContextData,
-    dto: CreateJournalEntryDto,
+    dto: CreateManualJournalDto,
   ) {
     const requestedBranch = dto.branchId ?? ctx.activeBranchId ?? ctx.branchId;
     if (requestedBranch) {
@@ -732,15 +872,20 @@ export class PostingEngineService {
       assertBranchAccess(ctx, null);
     }
 
-    return withTransaction(this.db, async (tx) =>
-      this.postEntry(tx, {
+    return withTransaction(this.db, async (tx) => {
+      await this.assertControlAccountsAllowed(
+        tx,
+        ctx,
+        dto.lines.map((l) => l.accountId),
+      );
+      // Provenance is server-owned: the client cannot claim another module's documents
+      // (sourceModule/sourceDocType/sourceDocId/sourceDocNumber from the body are ignored).
+      return this.postEntry(tx, {
         companyId: ctx.companyId,
         branchId: requestedBranch,
         postingDate: dto.postingDate,
-        sourceModule: dto.sourceModule,
-        sourceDocType: dto.sourceDocType,
-        sourceDocId: dto.sourceDocId,
-        sourceDocNumber: dto.sourceDocNumber,
+        sourceModule: MANUAL_JOURNAL_SOURCE_MODULE,
+        sourceDocType: MANUAL_JOURNAL_SOURCE_DOC_TYPE,
         memo: dto.memo ?? null,
         customData: dto.customData,
         postedByUserId: ctx.userId,
@@ -756,8 +901,49 @@ export class PostingEngineService {
           debit: line.debit,
           credit: line.credit,
         })),
-      }),
+      });
+    });
+  }
+
+  private async assertControlAccountsAllowed(
+    tx: ErpTransaction,
+    ctx: RequestContextData,
+    accountIds: readonly string[],
+  ): Promise<void> {
+    if (
+      hasPermission(
+        ctx.permissions,
+        CORE_PERMISSIONS.accounting.journalPostControl,
+      )
+    ) {
+      return;
+    }
+    const distinctIds = Array.from(new Set(accountIds));
+    if (distinctIds.length === 0) {
+      return;
+    }
+    const rows = await tx
+      .select({
+        code: accounts.code,
+        subType: accounts.subType,
+      })
+      .from(accounts)
+      .where(
+        and(
+          eq(accounts.companyId, ctx.companyId),
+          inArray(accounts.id, distinctIds),
+        ),
+      );
+    const blocked = rows.filter(
+      (a) => a.subType && CONTROL_ACCOUNT_SUB_TYPES.includes(a.subType),
     );
+    if (blocked.length > 0) {
+      throw new ForbiddenException(
+        `Manual journals cannot post to control account(s) ${blocked
+          .map((a) => a.code)
+          .join(', ')} (${CORE_PERMISSIONS.accounting.journalPostControl} required); use the owning sub-ledger document`,
+      );
+    }
   }
 
   async reverseManualJournal(
@@ -771,6 +957,8 @@ export class PostingEngineService {
         companyId: journalEntries.companyId,
         branchId: journalEntries.branchId,
         postedByUserId: journalEntries.postedByUserId,
+        sourceModule: journalEntries.sourceModule,
+        sourceDocType: journalEntries.sourceDocType,
       })
       .from(journalEntries)
       .where(
@@ -783,6 +971,19 @@ export class PostingEngineService {
 
     if (!existing) {
       throw new NotFoundException('Journal entry not found');
+    }
+
+    // Only journals created through the manual-journal endpoint may be reversed here. Entries
+    // owned by a source document (invoice, bill, payment, stock voucher, vertical, ...) are
+    // reversed through that document so its status, paid/credited amounts and stock stay in sync
+    // with the ledger (R2 B2b).
+    if (
+      existing.sourceModule !== MANUAL_JOURNAL_SOURCE_MODULE ||
+      existing.sourceDocType !== MANUAL_JOURNAL_SOURCE_DOC_TYPE
+    ) {
+      throw new ConflictException(
+        `Journal entry belongs to ${existing.sourceModule}/${existing.sourceDocType}; reverse it via the source document`,
+      );
     }
 
     assertRecordScope(ctx, {

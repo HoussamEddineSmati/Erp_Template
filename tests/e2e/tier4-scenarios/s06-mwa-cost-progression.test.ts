@@ -78,7 +78,7 @@ describe('Tier 4 Scenario S06: Moving Weighted Average (MWA) Cost Progression Ac
     it('executes 5-step GRN/Delivery MWA chain verifying stock_balances avgUnitCost, totalValue, and COGS journals', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

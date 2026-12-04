@@ -12,13 +12,11 @@
   },
   "dependencies": {
     "@erp/shared": "workspace:*",
-    "decimal.js": "^10.6.0",
     "lucide-react": "^1.84.0",
     "next": "^15.5.29",
     "qrcode": "^1.5.4",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "zod": "^3.25.76"
+    "react-dom": "^19.3.1"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

@@ -6,6 +6,7 @@ import {
   nonNegativeMoneySchema,
   positiveDecimalSchema,
   uuidSchema,
+  MAX_DOCUMENT_LINES,
 } from './common.dto';
 
 export const createWarehouseSchema = z.object({
@@ -37,7 +38,7 @@ export const stockAdjustmentSchema = z.object({
   warehouseId: uuidSchema,
   postingDate: isoDateSchema,
   reason: z.string().trim().min(2).max(500),
-  lines: z.array(stockAdjustmentLineSchema).min(1),
+  lines: z.array(stockAdjustmentLineSchema).min(1).max(MAX_DOCUMENT_LINES),
 });
 
 export const stockTransferLineSchema = z.object({
@@ -53,7 +54,7 @@ export const stockTransferSchema = z
     toWarehouseId: uuidSchema,
     postingDate: isoDateSchema,
     notes: z.string().trim().max(500).optional(),
-    lines: z.array(stockTransferLineSchema).min(1),
+    lines: z.array(stockTransferLineSchema).min(1).max(MAX_DOCUMENT_LINES),
   })
   .refine((data) => data.fromWarehouseId !== data.toWarehouseId, {
     message: 'Source and destination warehouses must be different',

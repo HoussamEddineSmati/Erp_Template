@@ -6,6 +6,7 @@ import {
   nonNegativeMoneySchema,
   positiveDecimalSchema,
   uuidSchema,
+  MAX_PRICE_LIST_ITEMS,
 } from './common.dto';
 
 export const createUomSchema = z.object({
@@ -88,7 +89,7 @@ export const createPriceListSchema = z.object({
   currencyCode: currencyCodeSchema.default('SAR'),
   priceListType: priceListTypeSchema.default('SALES'),
   isDefault: z.boolean().default(false),
-  items: z.array(priceListItemInputSchema).default([]),
+  items: z.array(priceListItemInputSchema).max(MAX_PRICE_LIST_ITEMS).default([]),
 });
 
 export type CreateUomDto = z.infer<typeof createUomSchema>;

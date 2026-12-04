@@ -119,6 +119,8 @@ interface LockedTargetCommercialRow {
   status: DocumentStatus;
   grand_total: string;
   paid_amount: string;
+  credited_amount?: string | null;
+  exchange_rate?: string | null;
   created_by_user_id: string;
 }
 
@@ -178,6 +180,29 @@ function sortAllocationsDeterministically<
     (a, b) =>
       a.targetType.localeCompare(b.targetType) ||
       a.targetId.localeCompare(b.targetId),
+  );
+}
+
+/** numeric(19,4) holds < 1e15; larger amounts must be a 422, never a database overflow (R2 m2). */
+const MAX_LEDGER_AMOUNT = toDecimal('999999999999999.9999');
+
+function assertWithinLedgerRange(label: string, value: string): void {
+  if (toDecimal(value).abs().gt(MAX_LEDGER_AMOUNT)) {
+    throw new UnprocessableEntityException(
+      `${label} exceeds the maximum supported value (< 1,000,000,000,000,000)`,
+    );
+  }
+}
+
+/** Open balance of a commercial document: grandTotal - paidAmount - creditedAmount. */
+function openBalanceOf(doc: {
+  grandTotal: string;
+  paidAmount: string;
+  creditedAmount?: string | null;
+}): string {
+  return subMoney(
+    subMoney(doc.grandTotal, doc.paidAmount),
+    doc.creditedAmount ?? '0.0000',
   );
 }
 
@@ -359,15 +384,29 @@ export class TreasuryService {
       requestedCurrencyCode,
     );
 
+    const isBaseCurrency =
+      currencyCode === company.baseCurrencyCode.toUpperCase();
+
     let exchangeRate: string;
-    if (requestedExchangeRate !== undefined) {
+    if (isBaseCurrency) {
+      // The rate of the base currency against itself is 1 by definition. Accepting anything else
+      // would let baseAmount (which drives the approval workflow thresholds and the GL) be
+      // forged independently of the money actually received/paid (R2 B1).
+      if (
+        requestedExchangeRate !== undefined &&
+        !toDecimal(requestedExchangeRate).eq(1)
+      ) {
+        throw new UnprocessableEntityException(
+          `Payments in the base currency (${currencyCode}) must use exchangeRate 1.000000`,
+        );
+      }
+      exchangeRate = '1.000000';
+    } else if (requestedExchangeRate !== undefined) {
       const dRate = toDecimal(requestedExchangeRate);
       if (dRate.lte(0)) {
         throw new BadRequestException('exchangeRate must be greater than zero');
       }
       exchangeRate = roundRate(dRate);
-    } else if (currencyCode === company.baseCurrencyCode.toUpperCase()) {
-      exchangeRate = '1.000000';
     } else {
       exchangeRate = await this.accountingConfigService.resolveExchangeRate(
         txOrDb,
@@ -446,6 +485,42 @@ export class TreasuryService {
       );
     }
     return account;
+  }
+
+  private async loadBankCashAccountRow(
+    txOrDb: DbExecutor,
+    companyId: string,
+    bankCashAccountId: string,
+  ) {
+    const [account] = await txOrDb
+      .select()
+      .from(bankCashAccounts)
+      .where(
+        and(
+          eq(bankCashAccounts.id, bankCashAccountId),
+          eq(bankCashAccounts.companyId, companyId),
+        ),
+      )
+      .limit(1);
+    if (!account) {
+      throw new NotFoundException(
+        `Bank/Cash account '${bankCashAccountId}' not found`,
+      );
+    }
+    return account;
+  }
+
+  private assertCurrencyMatchesBankAccount(
+    account: { code: string; currencyCode: string },
+    paymentCurrencyCode: string,
+  ): void {
+    if (
+      account.currencyCode.toUpperCase() !== paymentCurrencyCode.toUpperCase()
+    ) {
+      throw new UnprocessableEntityException(
+        `Payment currency (${paymentCurrencyCode}) must equal the currency of bank/cash account '${account.code}' (${account.currencyCode})`,
+      );
+    }
   }
 
   private async validateAllocationsDraft(
@@ -557,7 +632,7 @@ export class TreasuryService {
             `Target sales invoice '${target.docNumber}' currency (${target.currencyCode}) does not match payment currency (${params.currencyCode})`,
           );
         }
-        const openBalance = subMoney(target.grandTotal, target.paidAmount);
+        const openBalance = openBalanceOf(target);
         if (toDecimal(allocAmount).gt(toDecimal(openBalance))) {
           throw new ConflictException(
             `Allocated amount ${allocAmount} exceeds open balance ${openBalance} on sales invoice '${target.docNumber}'`,
@@ -605,7 +680,7 @@ export class TreasuryService {
             `Target supplier bill '${target.docNumber}' currency (${target.currencyCode}) does not match payment currency (${params.currencyCode})`,
           );
         }
-        const openBalance = subMoney(target.grandTotal, target.paidAmount);
+        const openBalance = openBalanceOf(target);
         if (toDecimal(allocAmount).gt(toDecimal(openBalance))) {
           throw new ConflictException(
             `Allocated amount ${allocAmount} exceeds open balance ${openBalance} on supplier bill '${target.docNumber}'`,
@@ -661,7 +736,7 @@ export class TreasuryService {
     const res = await tx.execute(
       sql`SELECT id, company_id, branch_id, doc_type, doc_number,
                  partner_id, currency_code, status, grand_total, paid_amount,
-                 created_by_user_id
+                 credited_amount, exchange_rate, created_by_user_id
           FROM sales_documents
           WHERE id = ${targetId} AND company_id = ${companyId}
           FOR UPDATE`,
@@ -683,7 +758,7 @@ export class TreasuryService {
     const res = await tx.execute(
       sql`SELECT id, company_id, branch_id, doc_type, doc_number,
                  partner_id, currency_code, status, grand_total, paid_amount,
-                 created_by_user_id
+                 credited_amount, exchange_rate, created_by_user_id
           FROM purchase_documents
           WHERE id = ${targetId} AND company_id = ${companyId}
           FOR UPDATE`,
@@ -758,6 +833,7 @@ export class TreasuryService {
     docNumber: string,
     baseCurrencyCode: string,
     jeLines: PostJournalLineInput[],
+    label = 'FX rounding adjustment',
   ): Promise<void> {
     let baseDebitTotal = '0.0000';
     let baseCreditTotal = '0.0000';
@@ -802,7 +878,7 @@ export class TreasuryService {
 
     jeLines.push({
       accountId: fxRoundingAccountId,
-      description: `FX rounding adjustment ${docNumber}`,
+      description: `${label} ${docNumber}`,
       currencyCode: baseCurrencyCode,
       exchangeRate: '1.000000',
       debit: needDebit ? absDiff : '0.0000',
@@ -1215,11 +1291,16 @@ export class TreasuryService {
     if (toDecimal(amount).lte(0)) {
       throw new BadRequestException('Payment amount must be greater than zero');
     }
+    assertWithinLedgerRange('Payment amount', amount);
 
     return withTransaction(this.db, async (tx) => {
       const branchId = await this.resolveBranchId(tx, ctx, dto.branchId);
 
-      await this.validateBankCashAccountRef(tx, ctx, dto.bankCashAccountId);
+      const bankAccount = await this.validateBankCashAccountRef(
+        tx,
+        ctx,
+        dto.bankCashAccountId,
+      );
       await this.validatePaymentPartner(
         tx,
         ctx.companyId,
@@ -1236,15 +1317,19 @@ export class TreasuryService {
           { allowUnknownKeys: true },
         );
 
+      // Default the payment currency to the bank/cash account's own currency; an explicit
+      // currency must equal it (the GL line posts the money to that account) (R2 m5).
       const { currencyCode, exchangeRate } = await this.resolveCurrencyAndRate(
         tx,
         ctx.companyId,
         dto.paymentDate,
-        dto.currencyCode,
+        dto.currencyCode ?? bankAccount.currencyCode,
         dto.exchangeRate,
       );
+      this.assertCurrencyMatchesBankAccount(bankAccount, currencyCode);
 
       const baseAmount = convertCurrency({ amount, exchangeRate });
+      assertWithinLedgerRange('Payment base amount', baseAmount);
 
       const validatedAllocations = await this.validateAllocationsDraft(tx, ctx, {
         paymentType: dto.paymentType,
@@ -1376,9 +1461,18 @@ export class TreasuryService {
 
       const nextBankCashAccountId =
         dto.bankCashAccountId ?? existing.bankCashAccountId;
-      if (dto.bankCashAccountId !== undefined) {
-        await this.validateBankCashAccountRef(tx, ctx, nextBankCashAccountId);
-      }
+      const nextBankAccount =
+        dto.bankCashAccountId !== undefined
+          ? await this.validateBankCashAccountRef(
+              tx,
+              ctx,
+              nextBankCashAccountId,
+            )
+          : await this.loadBankCashAccountRow(
+              tx,
+              ctx.companyId,
+              nextBankCashAccountId,
+            );
 
       const nextPaymentDate = dto.paymentDate ?? existing.paymentDate;
       const nextCustomData =
@@ -1404,6 +1498,8 @@ export class TreasuryService {
             : existing.exchangeRate),
       );
 
+      this.assertCurrencyMatchesBankAccount(nextBankAccount, currencyCode);
+
       const nextAmount =
         dto.amount !== undefined ? roundMoney(dto.amount) : existing.amount;
       if (toDecimal(nextAmount).lte(0)) {
@@ -1411,10 +1507,12 @@ export class TreasuryService {
           'Payment amount must be greater than zero',
         );
       }
+      assertWithinLedgerRange('Payment amount', nextAmount);
       const nextBaseAmount = convertCurrency({
         amount: nextAmount,
         exchangeRate,
       });
+      assertWithinLedgerRange('Payment base amount', nextBaseAmount);
 
       const existingAllocations = await this.fetchAllocations(tx, existing.id);
       const rawAllocationsToValidate =
@@ -1710,6 +1808,7 @@ export class TreasuryService {
         ctx.companyId,
         bankAccount.glAccountId,
       );
+      this.assertCurrencyMatchesBankAccount(bankAccount, payment.currencyCode);
 
       const partner = await this.validatePaymentPartner(
         tx,
@@ -1723,6 +1822,16 @@ export class TreasuryService {
       const postedAt = new Date();
 
       let totalAllocated = '0.0000';
+      // Per-allocation settlement at the TARGET document's exchange rate: the receivable /
+      // payable is relieved at the rate it was booked, and the difference against the cash
+      // leg (booked at the payment rate) is the realized FX gain/loss (R2 M9).
+      const settlementByRate = new Map<string, string>();
+      const addSettlement = (rate: string, amount: string): void => {
+        settlementByRate.set(
+          rate,
+          addMoney(settlementByRate.get(rate) ?? '0.0000', amount),
+        );
+      };
       for (const alloc of sortedAllocations) {
         totalAllocated = addMoney(totalAllocated, alloc.allocatedAmount);
 
@@ -1765,7 +1874,11 @@ export class TreasuryService {
               `Target sales invoice '${target.doc_number}' currency mismatch`,
             );
           }
-          const openBalance = subMoney(target.grand_total, target.paid_amount);
+          const openBalance = openBalanceOf({
+            grandTotal: target.grand_total,
+            paidAmount: target.paid_amount,
+            creditedAmount: target.credited_amount,
+          });
           if (toDecimal(alloc.allocatedAmount).gt(toDecimal(openBalance))) {
             throw new ConflictException(
               `Allocation ${alloc.allocatedAmount} exceeds open balance ${openBalance} on sales invoice '${target.doc_number}'`,
@@ -1782,6 +1895,10 @@ export class TreasuryService {
               updatedAt: postedAt,
             })
             .where(eq(salesDocuments.id, target.id));
+          addSettlement(
+            roundRate(target.exchange_rate ?? '1.000000'),
+            alloc.allocatedAmount,
+          );
         } else {
           if (payment.paymentType !== 'PAYMENT') {
             throw new UnprocessableEntityException(
@@ -1821,7 +1938,11 @@ export class TreasuryService {
               `Target supplier bill '${target.doc_number}' currency mismatch`,
             );
           }
-          const openBalance = subMoney(target.grand_total, target.paid_amount);
+          const openBalance = openBalanceOf({
+            grandTotal: target.grand_total,
+            paidAmount: target.paid_amount,
+            creditedAmount: target.credited_amount,
+          });
           if (toDecimal(alloc.allocatedAmount).gt(toDecimal(openBalance))) {
             throw new ConflictException(
               `Allocation ${alloc.allocatedAmount} exceeds open balance ${openBalance} on supplier bill '${target.doc_number}'`,
@@ -1838,6 +1959,10 @@ export class TreasuryService {
               updatedAt: postedAt,
             })
             .where(eq(purchaseDocuments.id, target.id));
+          addSettlement(
+            roundRate(target.exchange_rate ?? '1.000000'),
+            alloc.allocatedAmount,
+          );
         }
       }
 
@@ -1862,46 +1987,38 @@ export class TreasuryService {
               label: 'Accounts Payable',
             });
 
-      const jeLines: PostJournalLineInput[] =
-        payment.paymentType === 'RECEIPT'
-          ? [
-              {
-                accountId: bankAccount.glAccountId,
-                description: `Receipt ${payment.docNumber}`,
-                currencyCode: payment.currencyCode,
-                exchangeRate: payment.exchangeRate,
-                debit: payment.amount,
-                credit: '0.0000',
-              },
-              {
-                accountId: controlAccountId,
-                partnerId: payment.partnerId,
-                description: `AR settlement ${payment.docNumber}`,
-                currencyCode: payment.currencyCode,
-                exchangeRate: payment.exchangeRate,
-                debit: '0.0000',
-                credit: payment.amount,
-              },
-            ]
-          : [
-              {
-                accountId: controlAccountId,
-                partnerId: payment.partnerId,
-                description: `AP settlement ${payment.docNumber}`,
-                currencyCode: payment.currencyCode,
-                exchangeRate: payment.exchangeRate,
-                debit: payment.amount,
-                credit: '0.0000',
-              },
-              {
-                accountId: bankAccount.glAccountId,
-                description: `Payment ${payment.docNumber}`,
-                currencyCode: payment.currencyCode,
-                exchangeRate: payment.exchangeRate,
-                debit: '0.0000',
-                credit: payment.amount,
-              },
-            ];
+      // Unallocated remainder (on-account) stays at the payment's own rate.
+      const paymentRate = roundRate(payment.exchangeRate);
+      const unallocated = subMoney(payment.amount, totalAllocated);
+      if (toDecimal(unallocated).gt(0)) {
+        addSettlement(paymentRate, unallocated);
+      }
+      const settlementRates = Array.from(settlementByRate.keys());
+      const hasRealizedFx = settlementRates.some((r) => r !== paymentRate);
+
+      const isReceipt = payment.paymentType === 'RECEIPT';
+      const settlementLines: PostJournalLineInput[] = settlementRates.map(
+        (rate) => ({
+          accountId: controlAccountId,
+          partnerId: payment.partnerId,
+          description: `${isReceipt ? 'AR' : 'AP'} settlement ${payment.docNumber}`,
+          currencyCode: payment.currencyCode,
+          exchangeRate: rate,
+          debit: isReceipt ? '0.0000' : settlementByRate.get(rate)!,
+          credit: isReceipt ? settlementByRate.get(rate)! : '0.0000',
+        }),
+      );
+      const bankLine: PostJournalLineInput = {
+        accountId: bankAccount.glAccountId,
+        description: `${isReceipt ? 'Receipt' : 'Payment'} ${payment.docNumber}`,
+        currencyCode: payment.currencyCode,
+        exchangeRate: payment.exchangeRate,
+        debit: isReceipt ? payment.amount : '0.0000',
+        credit: isReceipt ? '0.0000' : payment.amount,
+      };
+      const jeLines: PostJournalLineInput[] = isReceipt
+        ? [bankLine, ...settlementLines]
+        : [...settlementLines, bankLine];
 
       await this.reconcileFxRoundingInTx(
         tx,
@@ -1909,6 +2026,7 @@ export class TreasuryService {
         payment.docNumber,
         company.baseCurrencyCode,
         jeLines,
+        hasRealizedFx ? 'Realized FX gain/loss' : 'FX rounding adjustment',
       );
 
       const je = await this.postingEngineService.postEntry(tx, {

@@ -48,9 +48,11 @@ import {
   createSalesDocumentBodySchema,
   postSalesDocumentSchema,
   reverseSalesDocumentSchema,
+  updateSalesDocumentSchema,
   workflowCommentBodySchema,
 } from '../modules/domains/sales/sales.dto';
 import { SalesService } from '../modules/domains/sales/sales.service';
+import { handleLineageQuery } from './commercial-lineage-mock';
 
 function extractSqlTextAndParams(queryObj: unknown): {
   text: string;
@@ -449,6 +451,8 @@ function createSalesHarness(opts?: {
   const exec = {
     execute: vi.fn(async (sqlQuery: unknown) => {
       const { text, params } = extractSqlTextAndParams(sqlQuery);
+      const lineage = handleLineageQuery('sales', text, params, salesDocs, salesLines);
+      if (lineage) return lineage;
       if (text.includes('INSERT INTO stock_balances')) {
         const [cId, wId, iId] = params as [string, string, string];
         const exists = balances.find(
@@ -518,6 +522,7 @@ function createSalesHarness(opts?: {
                   tax_total: match.taxTotal,
                   grand_total: match.grandTotal,
                   paid_amount: match.paidAmount,
+                  credited_amount: match.creditedAmount ?? '0.0000',
                   qr_payload: match.qrPayload ?? null,
                   journal_entry_id: match.journalEntryId ?? null,
                   reversed_by_document_id: match.reversedByDocumentId ?? null,
@@ -840,6 +845,7 @@ function createSalesHarness(opts?: {
 
   const sequenceService = {
     ensureSequence: vi.fn(async () => undefined),
+    ensureSequenceForDate: vi.fn(async () => undefined),
     nextValue: vi.fn(
       async (
         _tx: unknown,
@@ -942,15 +948,6 @@ function createSalesHarness(opts?: {
     ),
   } as unknown as AccountingConfigService;
 
-  const stockLedgerService = new StockLedgerService(
-    mockDb,
-    masterDataService,
-    warehousesService,
-    orgService,
-    sequenceService,
-    auditService,
-  );
-
   const postingEngineService = new PostingEngineService(
     mockDb,
     orgService,
@@ -958,6 +955,16 @@ function createSalesHarness(opts?: {
     auditService,
     customFieldsService,
     accountingConfigService,
+  );
+
+  const stockLedgerService = new StockLedgerService(
+    mockDb,
+    masterDataService,
+    warehousesService,
+    orgService,
+    sequenceService,
+    auditService,
+    postingEngineService,
   );
 
   const printingService = {
@@ -2228,5 +2235,618 @@ describe('SalesModule (F19)', () => {
       ],
     });
     expect(quote.branchId).toBe(h.ids.branchJedId);
+  });
+});
+
+describe('SalesModule tier-5 hardening (R2: B1/M3/M5/M8/m2/m3)', () => {
+  type Harness = ReturnType<typeof createSalesHarness>;
+  interface TestLine {
+    itemId: string;
+    uomId: string;
+    qty: string;
+    unitPrice: string;
+    discountAmount: string;
+    taxId?: string;
+  }
+
+  const svcLine = (h: Harness, qty: string, unitPrice: string) => ({
+    itemId: h.ids.serviceItemId,
+    uomId: h.ids.uomHrId,
+    qty,
+    unitPrice,
+    discountAmount: '0.0000',
+    taxId: h.ids.vat15Id,
+  });
+  const stockLine = (h: Harness, qty: string, unitPrice: string) => ({
+    itemId: h.ids.stockItemId,
+    uomId: h.ids.uomPcsId,
+    qty,
+    unitPrice,
+    discountAmount: '0.0000',
+  });
+  const mkDoc = (
+    h: Harness,
+    docType: 'ORDER' | 'DELIVERY' | 'INVOICE' | 'CREDIT_NOTE' | 'QUOTATION',
+    lines: TestLine[],
+    extra: Record<string, unknown> = {},
+  ) =>
+    h.salesService.createDocument(h.adminCtx, {
+      docType,
+      partnerId: h.ids.custId,
+      docDate: '2026-05-01',
+      customData: {},
+      lines,
+      ...extra,
+    } as Parameters<Harness['salesService']['createDocument']>[1]);
+  const postDoc = async (h: Harness, id: string) => {
+    await h.salesService.submitDocument(h.adminCtx, id, {});
+    return h.salesService.postDocument(h.adminCtx, id, {});
+  };
+  const stored = (h: Harness, id: string) =>
+    h.getState().salesDocs.find((d) => d.id === id)!;
+
+  it('B1: base-currency documents are forced to rate 1 and any other rate is rejected 422 on create and PATCH; foreign rates are kept', async () => {
+    const h = createSalesHarness();
+
+    await expect(
+      mkDoc(h, 'INVOICE', [svcLine(h, '1', '100')], { exchangeRate: '50.000000' }),
+    ).rejects.toThrow(UnprocessableEntityException);
+    await expect(
+      mkDoc(h, 'INVOICE', [svcLine(h, '1', '100')], {
+        currencyCode: 'sar',
+        exchangeRate: '0.100000',
+      }),
+    ).rejects.toThrow(UnprocessableEntityException);
+
+    const explicitOne = await mkDoc(h, 'INVOICE', [svcLine(h, '1', '100')], {
+      exchangeRate: '1',
+    });
+    expect(explicitOne.exchangeRate).toBe('1.000000');
+    const implicit = await mkDoc(h, 'INVOICE', [svcLine(h, '1', '100')]);
+    expect(implicit.exchangeRate).toBe('1.000000');
+
+    await expect(
+      h.salesService.updateDocument(h.adminCtx, implicit.id, {
+        exchangeRate: '2.000000',
+      }),
+    ).rejects.toThrow(UnprocessableEntityException);
+
+    // USD -> SAR documents keep the client supplied (or table) rate
+    const usd = await mkDoc(h, 'INVOICE', [svcLine(h, '1', '100')], {
+      currencyCode: 'USD',
+      exchangeRate: '3.700000',
+    });
+    expect(usd.exchangeRate).toBe('3.700000');
+    const usdTable = await mkDoc(h, 'INVOICE', [svcLine(h, '1', '100')], {
+      currencyCode: 'USD',
+    });
+    expect(usdTable.exchangeRate).toBe('3.750000');
+
+    // switching a USD draft to SAR resets to 1; PATCH of unrelated fields on a USD doc keeps its rate
+    const toSar = await h.salesService.updateDocument(h.adminCtx, usd.id, {
+      currencyCode: 'SAR',
+    });
+    expect(toSar.exchangeRate).toBe('1.000000');
+    const keepsRate = await h.salesService.updateDocument(h.adminCtx, usdTable.id, {
+      notes: 'rate stays',
+    });
+    expect(keepsRate.exchangeRate).toBe('3.750000');
+  });
+
+  it('M3: DELIVERY quantities are capped by the ORDER (cumulative, per item) at post time', async () => {
+    const h = createSalesHarness();
+    h.seedStock(h.ids.whRydId, h.ids.stockItemId, '20.000000', '2000.0000');
+    const order = await mkDoc(h, 'ORDER', [stockLine(h, '5', '100')]);
+    await postDoc(h, order.id);
+
+    const mkDn = (qty: string) =>
+      mkDoc(h, 'DELIVERY', [stockLine(h, qty, '100')], {
+        sourceDocumentId: order.id,
+        warehouseId: h.ids.whRydId,
+      });
+
+    const dn1 = await mkDn('3');
+    await postDoc(h, dn1.id);
+    const dn2 = await mkDn('3');
+    await expect(postDoc(h, dn2.id)).rejects.toThrow(UnprocessableEntityException);
+    expect(stored(h, dn2.id).status).not.toBe('POSTED');
+    expect(h.getState().balances[0]!.qtyOnHand).toBe('17.000000');
+
+    const dn3 = await mkDn('2');
+    await expect(postDoc(h, dn3.id)).resolves.toMatchObject({ status: 'POSTED' });
+
+    // an item that is not on the order has zero capacity
+    const alien = await mkDoc(h, 'DELIVERY', [svcLine(h, '1', '10')], {
+      sourceDocumentId: order.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await expect(postDoc(h, alien.id)).rejects.toThrow(/exceeds ordered quantity/);
+  });
+
+  it('M3: at most one POSTED INVOICE per DELIVERY, invoice qty <= delivered qty, and order-level cap across deliveries', async () => {
+    const h = createSalesHarness();
+    h.seedStock(h.ids.whRydId, h.ids.stockItemId, '20.000000', '2000.0000');
+    const order = await mkDoc(h, 'ORDER', [stockLine(h, '4', '100')]);
+    await postDoc(h, order.id);
+    const dn = await mkDoc(h, 'DELIVERY', [stockLine(h, '2', '100')], {
+      sourceDocumentId: order.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await postDoc(h, dn.id);
+
+    const tooMany = await mkDoc(h, 'INVOICE', [stockLine(h, '5', '100')], {
+      sourceDocumentId: dn.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await expect(postDoc(h, tooMany.id)).rejects.toThrow(UnprocessableEntityException);
+
+    const inv1 = await mkDoc(h, 'INVOICE', [stockLine(h, '2', '100')], {
+      sourceDocumentId: dn.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await postDoc(h, inv1.id);
+    const inv2 = await mkDoc(h, 'INVOICE', [stockLine(h, '2', '100')], {
+      sourceDocumentId: dn.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await expect(postDoc(h, inv2.id)).rejects.toThrow(ConflictException);
+    // invoicing a delivery never touches stock (skip logic): still 18 on hand
+    expect(h.getState().balances[0]!.qtyOnHand).toBe('18.000000');
+
+    // second delivery of 2 + its invoice fits the order (4); a third delivery does not
+    const dn2 = await mkDoc(h, 'DELIVERY', [stockLine(h, '2', '100')], {
+      sourceDocumentId: order.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await postDoc(h, dn2.id);
+    const inv3 = await mkDoc(h, 'INVOICE', [stockLine(h, '2', '100')], {
+      sourceDocumentId: dn2.id,
+    });
+    await expect(postDoc(h, inv3.id)).resolves.toMatchObject({ status: 'POSTED' });
+    const dn3 = await mkDoc(h, 'DELIVERY', [stockLine(h, '1', '100')], {
+      sourceDocumentId: order.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await expect(postDoc(h, dn3.id)).rejects.toThrow(UnprocessableEntityException);
+  });
+
+  it('M3: a stock-deducting INVOICE on an ORDER cannot coexist with POSTED deliveries (double deduction) in either order; non-stock invoices are capped by the order', async () => {
+    const h = createSalesHarness();
+    h.seedStock(h.ids.whRydId, h.ids.stockItemId, '20.000000', '2000.0000');
+
+    // delivery first -> warehouse invoice from the same ORDER is rejected 409
+    const o1 = await mkDoc(h, 'ORDER', [stockLine(h, '2', '100')]);
+    await postDoc(h, o1.id);
+    const d1 = await mkDoc(h, 'DELIVERY', [stockLine(h, '2', '100')], {
+      sourceDocumentId: o1.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await postDoc(h, d1.id);
+    const invWh = await mkDoc(h, 'INVOICE', [stockLine(h, '2', '100')], {
+      sourceDocumentId: o1.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await expect(postDoc(h, invWh.id)).rejects.toThrow(ConflictException);
+    expect(h.getState().balances[0]!.qtyOnHand).toBe('18.000000');
+    // ... but a non-stock invoice of the order is fine (billing only)
+    const invNoWh = await mkDoc(h, 'INVOICE', [stockLine(h, '2', '100')], {
+      sourceDocumentId: o1.id,
+    });
+    await expect(postDoc(h, invNoWh.id)).resolves.toMatchObject({ status: 'POSTED' });
+    // ... once; the order is now fully invoiced
+    const invNoWh2 = await mkDoc(h, 'INVOICE', [stockLine(h, '1', '100')], {
+      sourceDocumentId: o1.id,
+    });
+    await expect(postDoc(h, invNoWh2.id)).rejects.toThrow(UnprocessableEntityException);
+
+    // warehouse invoice first -> delivery of the same ORDER is rejected 409
+    const o2 = await mkDoc(h, 'ORDER', [stockLine(h, '2', '100')]);
+    await postDoc(h, o2.id);
+    const invFirst = await mkDoc(h, 'INVOICE', [stockLine(h, '2', '100')], {
+      sourceDocumentId: o2.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await postDoc(h, invFirst.id);
+    expect(h.getState().balances[0]!.qtyOnHand).toBe('16.000000');
+    const dLate = await mkDoc(h, 'DELIVERY', [stockLine(h, '2', '100')], {
+      sourceDocumentId: o2.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await expect(postDoc(h, dLate.id)).rejects.toThrow(ConflictException);
+    expect(h.getState().balances[0]!.qtyOnHand).toBe('16.000000');
+  });
+
+  it('M5/M3: CREDIT_NOTE maintains invoice.creditedAmount on post/reverse, caps cumulative credit, and blocks reversing a document with POSTED children', async () => {
+    const h = createSalesHarness();
+    const inv = await mkDoc(h, 'INVOICE', [svcLine(h, '2', '500')]);
+    await postDoc(h, inv.id);
+    expect(stored(h, inv.id).grandTotal).toBe('1150.0000');
+    expect(stored(h, inv.id).creditedAmount).toBe('0.0000');
+
+    const mkCn = (qty: string) =>
+      mkDoc(h, 'CREDIT_NOTE', [svcLine(h, qty, '500')], {
+        sourceDocumentId: inv.id,
+      });
+
+    const cn1 = await mkCn('1');
+    await postDoc(h, cn1.id);
+    expect(stored(h, inv.id).creditedAmount).toBe('575.0000');
+
+    // 575 + 1150 > 1150
+    const cnTooBig = await mkCn('2');
+    await expect(postDoc(h, cnTooBig.id)).rejects.toThrow(UnprocessableEntityException);
+    expect(stored(h, inv.id).creditedAmount).toBe('575.0000');
+
+    const cn2 = await mkCn('1');
+    await postDoc(h, cn2.id);
+    expect(stored(h, inv.id).creditedAmount).toBe('1150.0000');
+    const cn3 = await mkCn('1');
+    await expect(postDoc(h, cn3.id)).rejects.toThrow(UnprocessableEntityException);
+
+    // invoice with POSTED credit notes cannot be reversed
+    await expect(
+      h.salesService.reverseDocument(h.adminCtx, inv.id, {}),
+    ).rejects.toThrow(/dependent documents are still POSTED/);
+    await expect(
+      h.salesService.reverseDocument(h.adminCtx, inv.id, {}),
+    ).rejects.toThrow(ConflictException);
+
+    // reversing a CN gives the credit back; once none is POSTED the invoice can be reversed
+    await h.salesService.reverseDocument(h.adminCtx, cn2.id, {});
+    expect(stored(h, inv.id).creditedAmount).toBe('575.0000');
+    await h.salesService.reverseDocument(h.adminCtx, cn1.id, {});
+    expect(stored(h, inv.id).creditedAmount).toBe('0.0000');
+    const revInv = await h.salesService.reverseDocument(h.adminCtx, inv.id, {});
+    expect(revInv.status).toBe('REVERSED');
+  });
+
+  it('M5: CREDIT_NOTE must reference a POSTED INVOICE of same partner/currency and may not push the open balance negative', async () => {
+    const h = createSalesHarness();
+
+    const orphan = await mkDoc(h, 'CREDIT_NOTE', [svcLine(h, '1', '100')]);
+    await expect(postDoc(h, orphan.id)).rejects.toThrow(/must reference a POSTED INVOICE/);
+
+    const usdInv = await mkDoc(h, 'INVOICE', [svcLine(h, '1', '100')], {
+      currencyCode: 'USD',
+      exchangeRate: '3.750000',
+    });
+    await postDoc(h, usdInv.id);
+    // CN currency (default SAR) differs from the USD invoice -> rejected at create
+    await expect(
+      mkDoc(h, 'CREDIT_NOTE', [svcLine(h, '1', '100')], {
+        sourceDocumentId: usdInv.id,
+      }),
+    ).rejects.toThrow(/must match the source INVOICE currency/);
+    const usdCn = await mkDoc(h, 'CREDIT_NOTE', [svcLine(h, '1', '100')], {
+      sourceDocumentId: usdInv.id,
+      currencyCode: 'USD',
+      exchangeRate: '3.750000',
+    });
+    await expect(postDoc(h, usdCn.id)).resolves.toMatchObject({ status: 'POSTED' });
+    expect(stored(h, usdInv.id).creditedAmount).toBe('115.0000');
+
+    // paid invoices can be credited only while open balance stays >= 0
+    const inv = await mkDoc(h, 'INVOICE', [svcLine(h, '2', '500')]);
+    await postDoc(h, inv.id);
+    stored(h, inv.id).paidAmount = '1000.0000';
+    const cnPaid = await mkDoc(h, 'CREDIT_NOTE', [svcLine(h, '1', '500')], {
+      sourceDocumentId: inv.id,
+    });
+    await h.salesService.submitDocument(h.adminCtx, cnPaid.id, {});
+    await expect(
+      h.salesService.postDocument(h.adminCtx, cnPaid.id, {}),
+    ).rejects.toThrow(ConflictException);
+    stored(h, inv.id).paidAmount = '575.0000';
+    await expect(
+      h.salesService.postDocument(h.adminCtx, cnPaid.id, {}),
+    ).resolves.toMatchObject({ status: 'POSTED' });
+    expect(stored(h, inv.id).creditedAmount).toBe('575.0000');
+    // open balance = grandTotal - paid - credited = 0
+  });
+
+  it('m5: a CREDIT_NOTE inherits the invoice exchangeRate when omitted and any different rate is rejected (422) on create, PATCH and post', async () => {
+    const h = createSalesHarness();
+    const usdInv = await mkDoc(h, 'INVOICE', [svcLine(h, '1', '100')], {
+      currencyCode: 'USD',
+      exchangeRate: '3.800000',
+    });
+    await postDoc(h, usdInv.id);
+
+    // omitted rate: inherited from the invoice (the dated rate table would say 3.75)
+    const cn = await mkDoc(h, 'CREDIT_NOTE', [svcLine(h, '1', '100')], {
+      sourceDocumentId: usdInv.id,
+      currencyCode: 'USD',
+    });
+    expect(cn.exchangeRate).toBe('3.800000');
+
+    await expect(
+      mkDoc(h, 'CREDIT_NOTE', [svcLine(h, '1', '100')], {
+        sourceDocumentId: usdInv.id,
+        currencyCode: 'USD',
+        exchangeRate: '3.750000',
+      }),
+    ).rejects.toThrow(/exchangeRate 3.750000 must equal the source INVOICE/);
+
+    // PATCH: a different rate is rejected even though no lineage field changed; the same rate passes
+    await expect(
+      h.salesService.updateDocument(h.adminCtx, cn.id, { exchangeRate: '3.900000' }),
+    ).rejects.toThrow(UnprocessableEntityException);
+    await expect(
+      h.salesService.updateDocument(h.adminCtx, cn.id, { exchangeRate: '3.800000' }),
+    ).resolves.toMatchObject({ exchangeRate: '3.800000' });
+
+    // post: a draft whose rate drifted (e.g. edited before this rule) cannot be posted
+    stored(h, cn.id).exchangeRate = '3.900000';
+    await h.salesService.submitDocument(h.adminCtx, cn.id, {});
+    await expect(h.salesService.postDocument(h.adminCtx, cn.id, {})).rejects.toThrow(
+      /must equal the source INVOICE/,
+    );
+    stored(h, cn.id).exchangeRate = '3.800000';
+    await expect(h.salesService.postDocument(h.adminCtx, cn.id, {})).resolves.toMatchObject({
+      status: 'POSTED',
+    });
+  });
+
+  it('m6: crediting a paid invoice beyond its open balance is refused with a message that says to unallocate the payment first', async () => {
+    const h = createSalesHarness();
+    const inv = await mkDoc(h, 'INVOICE', [svcLine(h, '2', '500')]);
+    await postDoc(h, inv.id);
+    stored(h, inv.id).paidAmount = '1000.0000';
+    const cn = await mkDoc(h, 'CREDIT_NOTE', [svcLine(h, '1', '500')], {
+      sourceDocumentId: inv.id,
+    });
+    await h.salesService.submitDocument(h.adminCtx, cn.id, {});
+    await expect(h.salesService.postDocument(h.adminCtx, cn.id, {})).rejects.toThrow(
+      /Unallocate \(reverse\) the payment first/,
+    );
+    await expect(h.salesService.postDocument(h.adminCtx, cn.id, {})).rejects.toThrow(
+      ConflictException,
+    );
+  });
+
+  it('M3: posting and reversing a stock DELIVERY use ONE lock order: balances pre-locked -> stock counters -> journal (postEntry / reverseEntry) last', async () => {
+    const h = createSalesHarness();
+    h.seedStock(h.ids.whRydId, h.ids.stockItemId, '5.000000', '2000.0000');
+    const order: string[] = [];
+    const spies = [
+      vi.spyOn(StockLedgerService.prototype, 'preLockBalances'),
+      vi.spyOn(StockLedgerService.prototype, 'reverseVoucher'),
+      vi.spyOn(PostingEngineService.prototype, 'postEntry'),
+      vi.spyOn(PostingEngineService.prototype, 'reverseEntry'),
+    ];
+    try {
+      const dn = await mkDoc(h, 'DELIVERY', [stockLine(h, '2', '3500')], {
+        warehouseId: h.ids.whRydId,
+      });
+      await postDoc(h, dn.id);
+      const record = (label: string, spy: (typeof spies)[number]) =>
+        spy.mock.invocationCallOrder.map((n) => ({ n, label }));
+      const posting = [
+        ...record('preLockBalances', spies[0]!),
+        ...record('postEntry', spies[2]!),
+      ].sort((a, b) => a.n - b.n);
+      expect(posting.map((e) => e.label)).toEqual(['preLockBalances', 'postEntry']);
+
+      spies.forEach((s) => s.mockClear());
+      await h.salesService.reverseDocument(h.adminCtx, dn.id, { reason: 'undo' });
+      const reversing = [
+        ...record('reverseVoucher', spies[1]!),
+        ...record('preLockBalances', spies[0]!),
+        ...record('reverseEntry', spies[3]!),
+      ].sort((a, b) => a.n - b.n);
+      order.push(...reversing.map((e) => e.label));
+      // stock side (which pre-locks the voucher balances) strictly before the journal reversal
+      expect(order).toEqual(['reverseVoucher', 'preLockBalances', 'reverseEntry']);
+    } finally {
+      spies.forEach((s) => s.mockRestore());
+    }
+  });
+
+  it('M3: warehouse CREDIT_NOTE returned quantity is capped by invoiced minus already-returned quantity', async () => {
+    const h = createSalesHarness();
+    h.seedStock(h.ids.whRydId, h.ids.stockItemId, '10.000000', '2000.0000');
+    const inv = await mkDoc(h, 'INVOICE', [stockLine(h, '2', '3000')], {
+      warehouseId: h.ids.whRydId,
+    });
+    await postDoc(h, inv.id);
+    expect(h.getState().balances[0]!.qtyOnHand).toBe('8.000000');
+
+    const mkCn = (qty: string) =>
+      mkDoc(h, 'CREDIT_NOTE', [stockLine(h, qty, '1')], {
+        sourceDocumentId: inv.id,
+        warehouseId: h.ids.whRydId,
+      });
+    const cnOver = await mkCn('3');
+    await expect(postDoc(h, cnOver.id)).rejects.toThrow(/exceeds invoiced quantity/);
+    expect(h.getState().balances[0]!.qtyOnHand).toBe('8.000000');
+
+    const cn1 = await mkCn('1');
+    await postDoc(h, cn1.id);
+    const cn2 = await mkCn('2');
+    await expect(postDoc(h, cn2.id)).rejects.toThrow(/exceeds invoiced quantity/);
+    const cn3 = await mkCn('1');
+    await expect(postDoc(h, cn3.id)).resolves.toMatchObject({ status: 'POSTED' });
+    expect(h.getState().balances[0]!.qtyOnHand).toBe('10.000000');
+  });
+
+  it('M3: a DELIVERY / ORDER with a POSTED child cannot be reversed (409) until the child is reversed', async () => {
+    const h = createSalesHarness();
+    h.seedStock(h.ids.whRydId, h.ids.stockItemId, '10.000000', '2000.0000');
+    const order = await mkDoc(h, 'ORDER', [stockLine(h, '2', '100')]);
+    await postDoc(h, order.id);
+    const dn = await mkDoc(h, 'DELIVERY', [stockLine(h, '2', '100')], {
+      sourceDocumentId: order.id,
+      warehouseId: h.ids.whRydId,
+    });
+    await postDoc(h, dn.id);
+    const inv = await mkDoc(h, 'INVOICE', [stockLine(h, '2', '100')], {
+      sourceDocumentId: dn.id,
+    });
+    await postDoc(h, inv.id);
+
+    await expect(h.salesService.reverseDocument(h.adminCtx, dn.id, {})).rejects.toThrow(
+      ConflictException,
+    );
+    await expect(
+      h.salesService.reverseDocument(h.adminCtx, order.id, {}),
+    ).rejects.toThrow(ConflictException);
+    expect(stored(h, dn.id).status).toBe('POSTED');
+    expect(h.getState().balances[0]!.qtyOnHand).toBe('8.000000');
+
+    await h.salesService.reverseDocument(h.adminCtx, inv.id, {});
+    await h.salesService.reverseDocument(h.adminCtx, dn.id, {});
+    await h.salesService.reverseDocument(h.adminCtx, order.id, {});
+    expect(stored(h, order.id).status).toBe('REVERSED');
+    expect(h.getState().balances[0]!.qtyOnHand).toBe('10.000000');
+  });
+
+  it('M8: approval thresholds use the BASE-currency amount (USD 5,000 @ 3.75 = 18,750 SAR needs approval; USD 2,000 @ 3.75 = 7,500 does not)', async () => {
+    const h = createSalesHarness();
+    const big = await mkDoc(h, 'INVOICE', [stockLine(h, '1', '5000')], {
+      currencyCode: 'USD',
+      exchangeRate: '3.750000',
+    });
+    expect(big.grandTotal).toBe('5000.0000');
+    const submittedBig = await h.salesService.submitDocument(h.adminCtx, big.id, {});
+    expect(submittedBig.status).toBe('PENDING_APPROVAL');
+
+    const small = await mkDoc(h, 'INVOICE', [stockLine(h, '1', '2000')], {
+      currencyCode: 'USD',
+      exchangeRate: '3.750000',
+    });
+    const submittedSmall = await h.salesService.submitDocument(h.adminCtx, small.id, {});
+    expect(submittedSmall.status).toBe('APPROVED');
+  });
+
+  it('m3: a reversal postingDate earlier than the original posting date is rejected 422; same/later is accepted', async () => {
+    const h = createSalesHarness();
+    const inv = await mkDoc(h, 'INVOICE', [svcLine(h, '1', '100')], {
+      docDate: '2026-05-10',
+    });
+    await postDoc(h, inv.id);
+
+    await expect(
+      h.salesService.reverseDocument(h.adminCtx, inv.id, {
+        postingDate: '2026-05-09',
+      }),
+    ).rejects.toThrow(UnprocessableEntityException);
+    expect(stored(h, inv.id).status).toBe('POSTED');
+
+    const rev = await h.salesService.reverseDocument(h.adminCtx, inv.id, {
+      postingDate: '2026-05-10',
+    });
+    expect(rev.status).toBe('REVERSED');
+  });
+
+  it('m2: line and document amounts >= 1e15 (and quantities >= 1e13) are rejected 422 before reaching the DB', async () => {
+    const h = createSalesHarness();
+    await expect(
+      mkDoc(h, 'INVOICE', [
+        {
+          itemId: h.ids.serviceItemId,
+          uomId: h.ids.uomHrId,
+          qty: '9999999999.000000',
+          unitPrice: '999999999999.0000',
+          discountAmount: '0.0000',
+        } as TestLine,
+      ]),
+    ).rejects.toThrow(/exceeds the maximum supported monetary amount/);
+
+    // two lines each just under 1e15 whose sum overflows numeric(19,4)
+    const nearMax = {
+      itemId: h.ids.serviceItemId,
+      uomId: h.ids.uomHrId,
+      qty: '1',
+      unitPrice: '600000000000000.0000',
+      discountAmount: '0.0000',
+    } as TestLine;
+    await expect(mkDoc(h, 'INVOICE', [nearMax, nearMax])).rejects.toThrow(
+      UnprocessableEntityException,
+    );
+
+    // foreign-currency base conversion overflow
+    await expect(
+      mkDoc(h, 'INVOICE', [{ ...nearMax, unitPrice: '400000000000000.0000' }], {
+        currencyCode: 'USD',
+        exchangeRate: '3.750000',
+      }),
+    ).rejects.toThrow(/in base currency/);
+
+    await expect(
+      mkDoc(h, 'INVOICE', [
+        {
+          itemId: h.ids.serviceItemId,
+          uomId: h.ids.uomHrId,
+          qty: '10000000000000',
+          unitPrice: '0.0000',
+          discountAmount: '0.0000',
+        } as TestLine,
+      ]),
+    ).rejects.toThrow(/maximum supported quantity/);
+  });
+
+  it('m6: the FX rounding plug is bounded; a document whose totals do not reconcile at its rate is rejected 422 instead of being plugged', async () => {
+    const h = createSalesHarness();
+    const inv = await mkDoc(h, 'INVOICE', [svcLine(h, '1', '100')], {
+      currencyCode: 'USD',
+      exchangeRate: '3.750000',
+    });
+    // simulate corrupted data: header total no longer equals the sum of its lines
+    stored(h, inv.id).grandTotal = '200.0000';
+    await h.salesService.submitDocument(h.adminCtx, inv.id, {});
+    await expect(h.salesService.postDocument(h.adminCtx, inv.id, {})).rejects.toThrow(
+      /exceeds the maximum allowed rounding drift/,
+    );
+    expect(stored(h, inv.id).status).toBe('APPROVED');
+    expect(h.getState().jeEntries).toHaveLength(0);
+  });
+
+  it('DTO bounds: at most 500 lines and 100 customData keys on create/update', () => {
+    const line = {
+      itemId: '88888888-8888-4888-8888-888888888801',
+      uomId: '77777777-7777-4777-8777-777777777701',
+      qty: '1',
+      unitPrice: '1',
+    };
+    const base = {
+      docType: 'INVOICE',
+      partnerId: '66666666-6666-4666-8666-666666666601',
+      docDate: '2026-05-01',
+    };
+    const ok = createSalesDocumentBodySchema.safeParse({
+      ...base,
+      lines: Array.from({ length: 500 }, () => line),
+    });
+    expect(ok.success).toBe(true);
+    const tooManyLines = createSalesDocumentBodySchema.safeParse({
+      ...base,
+      lines: Array.from({ length: 501 }, () => line),
+    });
+    expect(tooManyLines.success).toBe(false);
+
+    const keys = (n: number) =>
+      Object.fromEntries(Array.from({ length: n }, (_, i) => [`k${i}`, i]));
+    expect(
+      createSalesDocumentBodySchema.safeParse({
+        ...base,
+        lines: [line],
+        customData: keys(100),
+      }).success,
+    ).toBe(true);
+    expect(
+      createSalesDocumentBodySchema.safeParse({
+        ...base,
+        lines: [line],
+        customData: keys(101),
+      }).success,
+    ).toBe(false);
+    expect(
+      updateSalesDocumentSchema.safeParse({ customData: keys(101) }).success,
+    ).toBe(false);
+    expect(
+      updateSalesDocumentSchema.safeParse({
+        lines: Array.from({ length: 501 }, () => line),
+      }).success,
+    ).toBe(false);
   });
 });

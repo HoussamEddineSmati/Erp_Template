@@ -1,5 +1,12 @@
 import { expect } from 'vitest';
 import { ERP_API_URL } from './env.js';
+import {
+  type StoredSession,
+  decodeJwtTimes,
+  hashPassword,
+  isFresh,
+  readSharedSession,
+} from './session-store.js';
 
 export interface ApiResponse<T = unknown> {
   status: number;
@@ -195,26 +202,58 @@ export class ErpApiClient {
     return this.request<T>('DELETE', route, undefined, extraHeaders);
   }
 
+  private applyAuthPayload(payload: AuthPayload, includeRefresh: boolean): void {
+    if (payload.accessToken) {
+      this.context.accessToken = payload.accessToken;
+    }
+    if (includeRefresh && payload.refreshToken) {
+      this.context.refreshToken = payload.refreshToken;
+    }
+    const companyId = payload.companyId ?? payload.user?.companyId;
+    const branchId = payload.branchId ?? payload.user?.branchId ?? payload.user?.defaultBranchId;
+    if (companyId) {
+      this.context.companyId = companyId;
+    }
+    if (branchId) {
+      this.context.branchId = branchId;
+    }
+  }
+
+  /**
+   * Real POST /auth/login. Use this (never `loginCached`) for every test that exercises login,
+   * wrong-password, lockout, throttling, refresh rotation, logout or any other session state.
+   */
   async login(email: string, password: string): Promise<ApiResponse<AuthPayload>> {
     const res = await this.post<AuthPayload>('/auth/login', { email, password });
     if (res.ok && res.data && typeof res.data === 'object') {
-      const payload = res.data.data ?? res.data;
-      if (payload.accessToken) {
-        this.context.accessToken = payload.accessToken;
-      }
-      if (payload.refreshToken) {
-        this.context.refreshToken = payload.refreshToken;
-      }
-      const companyId = payload.companyId ?? payload.user?.companyId;
-      const branchId = payload.branchId ?? payload.user?.branchId ?? payload.user?.defaultBranchId;
-      if (companyId) {
-        this.context.companyId = companyId;
-      }
-      if (branchId) {
-        this.context.branchId = branchId;
-      }
+      this.applyAuthPayload(res.data.data ?? res.data, true);
     }
     return res;
+  }
+
+  /**
+   * Login for INCIDENTAL setup with seeded credentials, without hitting the throttled endpoint.
+   *
+   * Reuses the access token that global-setup published for this user (falling back to a single real
+   * login per worker process when none is available / it is about to expire). The client receives the
+   * access token and scope ids only: NO refresh token, so `refresh()`/logout on a cached client fails
+   * loudly instead of rotating or revoking a session shared by other test files.
+   */
+  async loginCached(email: string, password: string): Promise<ApiResponse<AuthPayload>> {
+    const shared = readSharedSession(email, password);
+    const session = shared ?? (await processSession(this.baseUrl, email, password));
+    if ('status' in session) {
+      return session as ApiResponse<AuthPayload>; // real login failed: surface it unchanged
+    }
+    const body = structuredClone(session.body) as AuthPayload;
+    this.applyAuthPayload(body.data ?? body, false);
+    return {
+      status: 200,
+      ok: true,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      data: body,
+      rawText: JSON.stringify(body),
+    };
   }
 
   async refresh(refreshToken = this.context.refreshToken): Promise<ApiResponse<AuthPayload>> {
@@ -269,4 +308,69 @@ export function assertErrorEnvelope(
 
   expect(res.rawText).not.toMatch(/\bat\s+[A-Za-z0-9_$.]+\s+\(.*:\d+:\d+\)/);
   expect(res.rawText).not.toMatch(/SELECT\s+.+\s+FROM\s+/i);
+}
+
+/** Strips the refresh token from a login response body (shared sessions must never carry one). */
+function withoutRefreshToken(body: unknown): Record<string, unknown> {
+  const clone = structuredClone(body) as Record<string, unknown>;
+  const inner = (clone.data && typeof clone.data === 'object' ? clone.data : clone) as Record<
+    string,
+    unknown
+  >;
+  delete inner.refreshToken;
+  return clone;
+}
+
+/**
+ * Performs one REAL login and converts it into a shareable session (no refresh token).
+ * Returns the failing response when the login was not successful.
+ */
+export async function createSharedSession(
+  baseUrl: string,
+  email: string,
+  password: string,
+): Promise<StoredSession | ApiResponse<AuthPayload>> {
+  const probe = new ErpApiClient(baseUrl);
+  const res = await probe.login(email, password);
+  const accessToken = probe.getContext().accessToken;
+  const times = accessToken ? decodeJwtTimes(accessToken) : null;
+  if (!res.ok || !accessToken || !times) {
+    return res;
+  }
+  return {
+    email,
+    passwordHash: hashPassword(password),
+    body: withoutRefreshToken(res.data),
+    accessToken,
+    expiresAtMs: times.expMs,
+    issuedAtMs: times.iatMs,
+  };
+}
+
+// Per-process fallback cache (promise-memoised so parallel callers share one real login).
+const processSessions = new Map<string, Promise<StoredSession | ApiResponse<AuthPayload>>>();
+
+async function processSession(
+  baseUrl: string,
+  email: string,
+  password: string,
+): Promise<StoredSession | ApiResponse<AuthPayload>> {
+  const key = `${email.trim().toLowerCase()}|${hashPassword(password)}`;
+  const existing = processSessions.get(key);
+  if (existing) {
+    const settled = await existing;
+    if (!('status' in settled) && isFresh(settled)) {
+      return settled;
+    }
+    if (processSessions.get(key) === existing) {
+      processSessions.delete(key); // failed or expiring: log in again
+    }
+  }
+  const created = createSharedSession(baseUrl, email, password);
+  processSessions.set(key, created);
+  const result = await created;
+  if ('status' in result) {
+    processSessions.delete(key);
+  }
+  return result;
 }

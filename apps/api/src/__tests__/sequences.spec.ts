@@ -388,3 +388,76 @@ describe('SequenceService (F10)', () => {
     ).rejects.toThrow(ForbiddenException);
   });
 });
+
+describe('SequenceService provisioning (Tier 5 / R2 M7)', () => {
+  const companyId = '11111111-1111-4111-8111-111111111111';
+  const branchId = '22222222-2222-4222-8222-222222222222';
+
+  function makeExecutor(existing: boolean) {
+    const onConflictDoNothing = vi.fn(async () => []);
+    const values = vi.fn(() => ({ onConflictDoNothing }));
+    const insert = vi.fn(() => ({ values }));
+    const limit = vi.fn(async () => (existing ? [{ id: 'seq-1' }] : []));
+    const select = vi.fn(() => ({
+      from: vi.fn(() => ({ where: vi.fn(() => ({ limit })) })),
+    }));
+    const service = new SequenceService({} as ErpDatabase, {
+      log: vi.fn(),
+    } as unknown as AuditService);
+    return { service, tx: { select, insert } as unknown as ErpTransaction, insert, values, select };
+  }
+
+  it('ensureSequence probes without locking and does NOT insert when the counter exists (no wait on in-flight counter updates)', async () => {
+    const { service, tx, insert, select } = makeExecutor(true);
+    await service.ensureSequence(tx, {
+      companyId,
+      branchId,
+      docType: 'stkr',
+      fiscalYear: 2027,
+    });
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(insert).not.toHaveBeenCalled();
+  });
+
+  it('ensureSequence inserts a missing counter with the upper-cased docType as default prefix, starting at 1', async () => {
+    const { service, tx, values } = makeExecutor(false);
+    await service.ensureSequence(tx, {
+      companyId,
+      branchId,
+      docType: 'stkr',
+      fiscalYear: 2027,
+    });
+    expect(values).toHaveBeenCalledWith(
+      expect.objectContaining({
+        companyId,
+        branchId,
+        docType: 'STKR',
+        fiscalYear: 2027,
+        prefix: 'STKR',
+        nextNumber: 1,
+        padding: 5,
+      }),
+    );
+  });
+
+  it('ensureSequenceForDate derives the calendar year from the posting date and rejects malformed dates', async () => {
+    const { service, tx, values } = makeExecutor(false);
+    await service.ensureSequenceForDate(tx, {
+      companyId,
+      branchId,
+      docType: 'JE',
+      date: '2028-02-29',
+    });
+    expect(values).toHaveBeenCalledWith(
+      expect.objectContaining({ docType: 'JE', fiscalYear: 2028 }),
+    );
+    await expect(
+      service.ensureSequenceForDate(tx, {
+        companyId,
+        branchId,
+        docType: 'JE',
+        date: '29/02/2028',
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+});

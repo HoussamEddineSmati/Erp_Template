@@ -17,16 +17,13 @@ import {
       provide: LocalFsStorageProvider,
       useFactory: () => new LocalFsStorageProvider(),
     },
-    S3MinioStorageProvider,
     {
       provide: STORAGE_PROVIDER,
-      inject: [LocalFsStorageProvider, S3MinioStorageProvider],
-      useFactory: (
-        localFs: LocalFsStorageProvider,
-        s3Minio: S3MinioStorageProvider,
-      ): StorageProvider => {
+      inject: [LocalFsStorageProvider],
+      // Only build the S3 client when the s3 driver is selected.
+      useFactory: (localFs: LocalFsStorageProvider): StorageProvider => {
         const driver = (process.env.STORAGE_DRIVER ?? 'local').toLowerCase();
-        return driver === 's3' ? s3Minio : localFs;
+        return driver === 's3' ? new S3MinioStorageProvider() : localFs;
       },
     },
     AttachmentsService,

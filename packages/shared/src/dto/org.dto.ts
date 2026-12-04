@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { currencyCodeSchema, isoDateSchema, uuidSchema } from './common.dto';
+import { currencyCodeSchema, isoDateSchema, uuidSchema, boundedRecord } from './common.dto';
 
 export const createCompanySchema = z.object({
   code: z.string().trim().min(2).max(32),
@@ -13,7 +13,7 @@ export const createCompanySchema = z.object({
   phone: z.string().trim().max(64).optional(),
   email: z.string().trim().email().max(160).optional(),
   allowNegativeStock: z.boolean().default(false),
-  settings: z.record(z.unknown()).default({}),
+  settings: boundedRecord(z.unknown()).default({}),
 });
 
 export const createBranchSchema = z.object({

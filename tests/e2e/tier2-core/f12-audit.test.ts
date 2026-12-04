@@ -8,7 +8,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('rejects PUT/PATCH/DELETE mutations on /audit endpoints (append-only immutable trail)', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const id = crypto.randomUUID();
       const putRes = await client.put(`/audit/${id}`, { action: 'TAMPER' });
@@ -28,7 +28,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects unauthorized user lacking audit:read permission with HTTP 403', async () => {
       const admin = new ErpApiClient();
-      await admin.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await admin.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const email = `${runTag('noaud').toLowerCase()}@alnoor.erp.local`;
       const createUser = await admin.post('/iam/users', {
@@ -55,7 +55,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('enforces cross-company tenant isolation on audit queries', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const branchRes = await client.post('/org/branches', {
         companyId: client.getContext().companyId,
@@ -77,7 +77,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects malformed date range or negative pagination bounds on /audit', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.get('/audit?from=invalid-date&limit=-5');
       assertErrorEnvelope(res, [400, 422], 'Invalid audit query params');

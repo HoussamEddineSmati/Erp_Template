@@ -313,7 +313,7 @@ describe('Tier 3 Pairwise (01): O2C Chain (Sales × Master Data × Inventory × 
   describe.skipIf(!shouldRunLiveApi())('Live O2C End-to-End Integration', () => {
     it('executes live O2C Quotation -> Sales Order -> Delivery Note (Stock OUT & COGS) -> Sales Invoice (AR/VAT GL & TLV QR) -> Partial & Final Receipt Allocation', async () => {
       const client = new ErpApiClient();
-      const loginRes = await client.login(
+      const loginRes = await client.loginCached(
         SEEDED_ADMIN_CREDENTIALS.email,
         SEEDED_ADMIN_CREDENTIALS.password,
       );
@@ -321,7 +321,7 @@ describe('Tier 3 Pairwise (01): O2C Chain (Sales × Master Data × Inventory × 
 
       const financeClient = new ErpApiClient();
       assertStatus(
-        await financeClient.login('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
+        await financeClient.loginCached('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Finance Manager login',
       );
@@ -534,7 +534,7 @@ describe('Tier 3 Pairwise (01): O2C Chain (Sales × Master Data × Inventory × 
     it('reverses a posted Sales Invoice and Delivery Note via contra-entries without mutating original ledger rows', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

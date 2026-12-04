@@ -7,6 +7,7 @@ import {
   nonNegativeMoneySchema,
   positiveDecimalSchema,
   uuidSchema,
+  MAX_DOCUMENT_LINES,
 } from './common.dto';
 
 export const salesDocTypeSchema = z.enum([
@@ -40,7 +41,7 @@ export const createSalesDocumentSchema = z
     exchangeRate: positiveDecimalSchema.default('1.000000'),
     notes: z.string().trim().max(1000).optional(),
     customData: customDataSchema,
-    lines: z.array(salesDocumentLineSchema).min(1),
+    lines: z.array(salesDocumentLineSchema).min(1).max(MAX_DOCUMENT_LINES),
   })
   .refine((data) => !data.dueDate || data.dueDate >= data.docDate, {
     message: 'dueDate must be on or after docDate',
@@ -78,7 +79,7 @@ export const createPurchaseDocumentSchema = z
     exchangeRate: positiveDecimalSchema.default('1.000000'),
     notes: z.string().trim().max(1000).optional(),
     customData: customDataSchema,
-    lines: z.array(purchaseDocumentLineSchema).min(1),
+    lines: z.array(purchaseDocumentLineSchema).min(1).max(MAX_DOCUMENT_LINES),
   })
   .refine((data) => !data.dueDate || data.dueDate >= data.docDate, {
     message: 'dueDate must be on or after docDate',
@@ -149,7 +150,7 @@ export const createPaymentEntrySchema = z
     ),
     memo: z.string().trim().max(1000).optional(),
     customData: customDataSchema,
-    allocations: z.array(paymentAllocationInputSchema).default([]),
+    allocations: z.array(paymentAllocationInputSchema).max(MAX_DOCUMENT_LINES).default([]),
   })
   .refine(
     (data) => {

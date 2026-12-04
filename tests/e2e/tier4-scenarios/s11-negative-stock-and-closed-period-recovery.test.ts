@@ -62,7 +62,7 @@ describe('Tier 4 Scenario S11: Negative-Stock & Closed-Fiscal-Period Boundary Re
     it('rejects negative-stock Delivery atomically and recovers after adjustment, then rejects CLOSED period posting with zero sequence gap after reopen', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );
@@ -136,34 +136,67 @@ describe('Tier 4 Scenario S11: Negative-Stock & Closed-Fiscal-Period Boundary Re
       expect((await fetchStockBalance(client, ctx.whRydId, item.id)).qtyOnHand).toBe('1.000000');
 
       // Closed fiscal period boundary + recovery (zero JE sequence gap)
+      // Pick a year in the allowed /sequences range [2000..2100] (we use [2030..2100])
+      // that has neither an overlapping fiscal year nor an existing JE sequence for the
+      // branch. Candidates are tried in random order and a 409 (e.g. a parallel test file
+      // grabbed the same year) simply moves on to the next candidate, so the test never
+      // depends on how many far-future years other tests have consumed.
+      const MIN_YEAR = 2030;
+      const MAX_YEAR = 2100;
       const fyListRes = await client.get('/org/fiscal-years');
       assertStatus(fyListRes, 200, 'List fiscal years');
-      const fys = extractArray<{ code?: string; startDate?: string; endDate?: string }>(fyListRes);
-      let maxYear = 2029;
-      for (const fy of fys) {
-        for (const candidate of [
-          fy.startDate?.slice(0, 4),
-          fy.endDate?.slice(0, 4),
-          fy.code?.match(/\b(\d{4})\b/)?.[1],
-        ]) {
-          const parsed = Number(candidate);
-          if (Number.isInteger(parsed) && parsed >= 2026 && parsed < 9999) {
-            maxYear = Math.max(maxYear, parsed);
-          }
+      const usedYears = new Set<number>();
+      for (const fy of extractArray<{ code?: string; startDate?: string; endDate?: string }>(fyListRes)) {
+        const startYear = Number(fy.startDate?.slice(0, 4));
+        const endYear = Number(fy.endDate?.slice(0, 4));
+        if (Number.isInteger(startYear) && Number.isInteger(endYear) && endYear >= startYear) {
+          for (let y = startYear; y <= endYear; y += 1) usedYears.add(y);
+        }
+        const codeYear = Number(fy.code?.match(/(?<!\d)(\d{4})(?!\d)/)?.[1]);
+        if (Number.isInteger(codeYear)) usedYears.add(codeYear);
+      }
+      const seqListRes = await client.get(`/sequences?branchId=${encodeURIComponent(ctx.branchRydId)}`);
+      assertStatus(seqListRes, 200, 'List sequences');
+      for (const seq of extractArray<{ docType?: string; fiscalYear?: number | string }>(seqListRes)) {
+        if (seq.docType === 'JE' && Number.isInteger(Number(seq.fiscalYear))) {
+          usedYears.add(Number(seq.fiscalYear));
         }
       }
-      const testYear = Math.max(2030, maxYear + 1);
+      const candidates: number[] = [];
+      for (let y = MIN_YEAR; y <= MAX_YEAR; y += 1) {
+        if (!usedYears.has(y)) candidates.push(y);
+      }
+      for (let i = candidates.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [candidates[i], candidates[j]] = [candidates[j]!, candidates[i]!];
+      }
+      expect(
+        candidates.length,
+        `No free fiscal year left in [${MIN_YEAR}, ${MAX_YEAR}] for S11 (all consumed by earlier runs/tests)`,
+      ).toBeGreaterThan(0);
 
-      const fyRes = await client.post('/org/fiscal-years', {
-        code: `FY${testYear}-${tag.slice(-4)}`,
-        nameEn: `Test Year ${testYear}`,
-        nameAr: `سنة ${testYear}`,
-        startDate: `${testYear}-01-01`,
-        endDate: `${testYear}-12-31`,
-        autoGenerateMonthlyPeriods: true,
-      });
-      assertStatus(fyRes, [200, 201], 'Create isolated test fiscal year');
-      const fy = unwrapData<{ id: string }>(fyRes);
+      let testYear = 0;
+      let fy: { id: string } | undefined;
+      for (const candidate of candidates.slice(0, 10)) {
+        const fyRes = await client.post('/org/fiscal-years', {
+          code: `FY${candidate}-${tag.slice(-4)}`,
+          nameEn: `Test Year ${candidate}`,
+          nameAr: `سنة ${candidate}`,
+          startDate: `${candidate}-01-01`,
+          endDate: `${candidate}-12-31`,
+          autoGenerateMonthlyPeriods: true,
+        });
+        if (fyRes.status === 409) {
+          continue;
+        }
+        assertStatus(fyRes, [200, 201], 'Create isolated test fiscal year');
+        testYear = candidate;
+        fy = unwrapData<{ id: string }>(fyRes);
+        break;
+      }
+      if (!fy) {
+        throw new Error('Could not create an isolated S11 fiscal year after 10 candidate attempts (all 409)');
+      }
 
       const periodsRes = await client.get(`/org/fiscal-periods?fiscalYearId=${encodeURIComponent(fy.id)}`);
       assertStatus(periodsRes, 200, 'List periods');
@@ -172,14 +205,26 @@ describe('Tier 4 Scenario S11: Negative-Stock & Closed-Fiscal-Period Boundary Re
       expect(janPeriod).toBeDefined();
 
       // Configure JE sequence for testYear to verify zero-gap rollback
-      await client.post('/sequences', {
-        companyId: ctx.companyId,
-        branchId: ctx.branchRydId,
-        docType: 'JE',
-        fiscalYear: testYear,
-        prefix: 'JE',
-        padding: 5,
-      });
+      // createFiscalYear provisions sequences itself, so 409 ("already exists") is valid here.
+      assertStatus(
+        await client.post('/sequences', {
+          companyId: ctx.companyId,
+          branchId: ctx.branchRydId,
+          docType: 'JE',
+          fiscalYear: testYear,
+          prefix: 'JE',
+          padding: 5,
+        }),
+        [200, 201, 409],
+        `Configure JE sequence for fiscal year ${testYear}`,
+      );
+      const jeSeqListRes = await client.get(`/sequences?branchId=${encodeURIComponent(ctx.branchRydId)}`);
+      assertStatus(jeSeqListRes, 200, 'List sequences after configuring JE sequence');
+      expect(
+        extractArray<{ docType?: string; fiscalYear?: number | string }>(jeSeqListRes).some(
+          (seq) => seq.docType === 'JE' && Number(seq.fiscalYear) === testYear,
+        ),
+      ).toBe(true);
 
       const expAcc = await resolveAccountByCode(client, '5210');
       const bankAcc = await resolveAccountByCode(client, '1112');

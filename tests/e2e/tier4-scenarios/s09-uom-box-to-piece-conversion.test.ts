@@ -69,7 +69,7 @@ describe('Tier 4 Scenario S09: UoM Box-to-Piece Conversion Across Purchasing, St
     it('receives 2 BOX (24 PCS @ 100.0000), delivers 7 PCS then 1 BOX (12 PCS), leaving 5.000000 PCS (500.0000)', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

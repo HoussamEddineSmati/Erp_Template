@@ -11,6 +11,7 @@ import {
   existsRel,
   findPrivacyAndGoogleViolations,
   readJsonRel,
+  readTextRel,
 } from '../helpers/workspace-inspector.js';
 
 describe.skipIf(!hasAnyWorkspaceArtifact() && !REQUIRE_M1)(
@@ -32,6 +33,30 @@ describe.skipIf(!hasAnyWorkspaceArtifact() && !REQUIRE_M1)(
       const telemetry = checkTelemetryDisabled();
       expect(telemetry.envExampleOk, telemetry.details.join('; ')).toBe(true);
       expect(telemetry.turboOrPkgOk, telemetry.details.join('; ')).toBe(true);
+    });
+
+    it('disables Turborepo telemetry (TURBO_TELEMETRY_DISABLED=1, DO_NOT_TRACK=1) in env example, turbo.json and root scripts', () => {
+      expect(hasRootConfigs()).toBe(true);
+      const envExample = readTextRel('.env.example');
+      expect(envExample).toMatch(/^TURBO_TELEMETRY_DISABLED\s*=\s*["']?1["']?\s*$/m);
+      expect(envExample).toMatch(/^DO_NOT_TRACK\s*=\s*["']?1["']?\s*$/m);
+
+      const turbo = readJsonRel<{ globalEnv?: string[] }>('turbo.json');
+      expect(turbo.globalEnv ?? []).toEqual(
+        expect.arrayContaining(['TURBO_TELEMETRY_DISABLED', 'DO_NOT_TRACK']),
+      );
+
+      const rootPkg = readJsonRel<{ scripts?: Record<string, string> }>('package.json');
+      const turboScripts = Object.entries(rootPkg.scripts ?? {}).filter(([, cmd]) =>
+        /\bturbo\b/.test(cmd),
+      );
+      expect(turboScripts.length).toBeGreaterThan(0);
+      for (const [name, cmd] of turboScripts) {
+        expect(cmd, `root script "${name}" must disable turbo telemetry`).toMatch(
+          /TURBO_TELEMETRY_DISABLED=1/,
+        );
+        expect(cmd, `root script "${name}" must set DO_NOT_TRACK=1`).toMatch(/DO_NOT_TRACK=1/);
+      }
     });
 
     it('root and workspace package manifests ban Google/third-party auth & telemetry dependencies', () => {

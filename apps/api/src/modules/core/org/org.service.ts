@@ -31,6 +31,7 @@ import {
   withTransaction,
 } from '../../../common/db/drizzle.tokens';
 import { AuditService } from '../audit/audit.service';
+import { STANDARD_DOC_TYPES, SequenceService } from '../sequences/sequences.service';
 
 export interface CreateFiscalYearInput {
   companyId?: string;
@@ -99,7 +100,35 @@ export class OrgService {
   constructor(
     @Inject(DRIZZLE_DB) private readonly db: ErpDatabase,
     private readonly auditService: AuditService,
+    private readonly sequenceService: SequenceService,
   ) {}
+
+  /**
+   * Idempotently provisions every standard document counter (docType x branch x calendar year)
+   * for the given company so that a new fiscal year / branch never hits a "No document sequence
+   * configured" failure on first use (R2 M7).
+   */
+  private async provisionStandardSequences(
+    txOrDb: DbExecutor,
+    companyId: string,
+    branchIds: readonly string[],
+    years: readonly number[],
+  ): Promise<void> {
+    for (const branchId of branchIds) {
+      for (const fiscalYear of years) {
+        for (const docType of STANDARD_DOC_TYPES) {
+          await this.sequenceService.ensureSequence(txOrDb, {
+            companyId,
+            branchId,
+            docType,
+            fiscalYear,
+            prefix: docType,
+            padding: 5,
+          });
+        }
+      }
+    }
+  }
 
   async listCompanies(ctx: RequestContextData) {
     if (ctx.effectiveScope === 'ALL') {
@@ -267,6 +296,30 @@ export class OrgService {
         ipAddress: ctx.ipAddress ?? null,
       });
 
+      const existingYears = await tx
+        .select({
+          startDate: fiscalYears.startDate,
+          endDate: fiscalYears.endDate,
+        })
+        .from(fiscalYears)
+        .where(eq(fiscalYears.companyId, targetCompanyId));
+      const years = new Set<number>();
+      for (const fy of existingYears) {
+        for (
+          let y = Number(fy.startDate.slice(0, 4));
+          y <= Number(fy.endDate.slice(0, 4));
+          y += 1
+        ) {
+          years.add(y);
+        }
+      }
+      await this.provisionStandardSequences(
+        tx,
+        targetCompanyId,
+        [created.id],
+        Array.from(years).sort(),
+      );
+
       return created;
     });
   }
@@ -355,6 +408,25 @@ export class OrgService {
         }
       }
 
+      const companyBranches = await tx
+        .select({ id: branches.id })
+        .from(branches)
+        .where(eq(branches.companyId, ctx.companyId));
+      const fyYears: number[] = [];
+      for (
+        let y = Number(input.startDate.slice(0, 4));
+        y <= Number(input.endDate.slice(0, 4));
+        y += 1
+      ) {
+        fyYears.push(y);
+      }
+      await this.provisionStandardSequences(
+        tx,
+        ctx.companyId,
+        companyBranches.map((b) => b.id),
+        fyYears,
+      );
+
       await this.auditService.log(tx, {
         companyId: ctx.companyId,
         branchId: ctx.activeBranchId,
@@ -405,28 +477,32 @@ export class OrgService {
     periodId: string,
     status: UpdateFiscalPeriodStatusDto['status'],
   ) {
-    const [existing] = await this.db
-      .select()
-      .from(fiscalPeriods)
-      .where(
-        and(
-          eq(fiscalPeriods.id, periodId),
-          eq(fiscalPeriods.companyId, ctx.companyId),
-        ),
-      )
-      .limit(1);
-
-    if (!existing) {
-      throw new NotFoundException('Fiscal period not found');
-    }
-
-    if (existing.status === 'LOCKED' && status !== 'LOCKED') {
-      throw new UnprocessableEntityException(
-        'A LOCKED fiscal period cannot be reopened or unlocked',
-      );
-    }
-
     return withTransaction(this.db, async (tx) => {
+      // FOR UPDATE conflicts with the FOR SHARE every posting transaction takes in
+      // requireOpenFiscalPeriod: a close waits for in-flight postings to commit, and any
+      // posting that starts afterwards re-reads the new status (R2 M6).
+      const [existing] = await tx
+        .select()
+        .from(fiscalPeriods)
+        .where(
+          and(
+            eq(fiscalPeriods.id, periodId),
+            eq(fiscalPeriods.companyId, ctx.companyId),
+          ),
+        )
+        .limit(1)
+        .for('update');
+
+      if (!existing) {
+        throw new NotFoundException('Fiscal period not found');
+      }
+
+      if (existing.status === 'LOCKED' && status !== 'LOCKED') {
+        throw new UnprocessableEntityException(
+          'A LOCKED fiscal period cannot be reopened or unlocked',
+        );
+      }
+
       const [updated] = await tx
         .update(fiscalPeriods)
         .set({
@@ -453,12 +529,37 @@ export class OrgService {
     });
   }
 
+  /**
+   * Posting gate. Resolves the fiscal period covering `postingDate`, requires it to be OPEN and
+   * pins the row with FOR SHARE for the rest of the caller's transaction so a concurrent
+   * CLOSE/LOCK (FOR UPDATE in updateFiscalPeriodStatus) cannot commit between this gate and the
+   * ledger insert (R2 M6). Callers MUST pass their transaction handle; with a bare db handle the
+   * lock is released immediately and the gate degrades to a plain read.
+   */
   async requireOpenFiscalPeriod(
     txOrDb: DbExecutor,
     companyId: string,
     postingDate: string,
   ): Promise<typeof fiscalPeriods.$inferSelect> {
-    const [period] = await txOrDb
+    return this.loadOpenFiscalPeriod(txOrDb, companyId, postingDate, true);
+  }
+
+  /** Read-only variant (no row lock) used by the resolve endpoint. */
+  async resolveOpenFiscalPeriod(
+    txOrDb: DbExecutor,
+    companyId: string,
+    postingDate: string,
+  ): Promise<typeof fiscalPeriods.$inferSelect> {
+    return this.loadOpenFiscalPeriod(txOrDb, companyId, postingDate, false);
+  }
+
+  private async loadOpenFiscalPeriod(
+    txOrDb: DbExecutor,
+    companyId: string,
+    postingDate: string,
+    lockShared: boolean,
+  ): Promise<typeof fiscalPeriods.$inferSelect> {
+    const query = txOrDb
       .select()
       .from(fiscalPeriods)
       .where(
@@ -469,6 +570,7 @@ export class OrgService {
         ),
       )
       .limit(1);
+    const [period] = lockShared ? await query.for('share') : await query;
 
     if (!period) {
       throw new UnprocessableEntityException(
@@ -483,13 +585,5 @@ export class OrgService {
     }
 
     return period;
-  }
-
-  async resolveOpenFiscalPeriod(
-    txOrDb: DbExecutor,
-    companyId: string,
-    postingDate: string,
-  ): Promise<typeof fiscalPeriods.$inferSelect> {
-    return this.requireOpenFiscalPeriod(txOrDb, companyId, postingDate);
   }
 }

@@ -242,7 +242,7 @@ export async function createStockItem(
 
 export async function loginFinanceClient(): Promise<ErpApiClient> {
   const client = new ErpApiClient();
-  const res = await client.login('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password);
+  const res = await client.loginCached('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password);
   assertStatus(res, [200, 201], 'Finance Manager login');
   return client;
 }

@@ -121,6 +121,8 @@ export const CORE_PERMISSIONS = {
     journalPost: 'accounting:journal:post',
     journalReverse: 'accounting:journal:reverse',
     reportRead: 'accounting:report:read',
+    /** Manual journals touching AR/AP/Inventory/GRNI control accounts (R2 m1). Appended last: order is stable. */
+    journalPostControl: 'accounting:journal:post_control',
   },
 } as const;
 

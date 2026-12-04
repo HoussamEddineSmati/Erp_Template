@@ -77,6 +77,28 @@ export const paginationQuerySchema = z.object({
   search: z.string().trim().max(120).optional(),
 });
 
-export const customDataSchema = z.record(z.unknown()).default({});
+/**
+ * Upper bounds for client-controlled collections. Unbounded arrays/records let a single request
+ * make the validator (and downstream posting loops) do unbounded work (zod GHSA-mrhx-c7xc-m3w5).
+ */
+export const MAX_DOCUMENT_LINES = 500;
+export const MAX_RECORD_KEYS = 200;
+export const MAX_ID_LIST_ITEMS = 500;
+export const MAX_WORKFLOW_STEPS = 50;
+export const MAX_PRICE_LIST_ITEMS = 5000;
+
+/** `z.record` with a maximum number of keys (zod 3 records have no `.max()`). */
+export function boundedRecord<V extends z.ZodTypeAny>(
+  valueSchema: V,
+  maxKeys: number = MAX_RECORD_KEYS,
+) {
+  return z
+    .record(valueSchema)
+    .refine((rec) => Object.keys(rec).length <= maxKeys, {
+      message: `Must contain at most ${maxKeys} keys`,
+    });
+}
+
+export const customDataSchema = boundedRecord(z.unknown()).default({});
 
 export type PaginationQueryDto = z.infer<typeof paginationQuerySchema>;

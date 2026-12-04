@@ -5,7 +5,9 @@ import {
 } from '@nestjs/common';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  accounts,
   companies,
+  journalEntries,
   stockBalances,
   stockLedgerEntries,
   uomConversions,
@@ -16,6 +18,12 @@ import type { AuditService } from '../modules/core/audit/audit.service';
 import type { CustomFieldsService } from '../modules/core/custom-fields/custom-fields.service';
 import type { OrgService } from '../modules/core/org/org.service';
 import type { SequenceService } from '../modules/core/sequences/sequences.service';
+import type { PostingEngineService } from '../modules/domains/accounting/posting-engine.service';
+import {
+  MAX_STOCK_VOUCHER_LINES,
+  stockAdjustmentSchema,
+  stockTransferSchema,
+} from '../modules/domains/inventory/inventory.dto';
 import { StockLedgerService } from '../modules/domains/inventory/stock-ledger.service';
 import type { WarehousesService } from '../modules/domains/inventory/warehouses.service';
 import { MasterDataService } from '../modules/domains/master-data/master-data.service';
@@ -59,6 +67,10 @@ interface HarnessState {
   lockOrder: Array<{ warehouseId: string; itemId: string }>;
   lockEvents: string[];
   seqCounter: number;
+  accounts: Array<{ id: string; code: string; subType: string | null }>;
+  journalEntries: Array<Record<string, unknown>>;
+  ensured: string[];
+  sequenceDocTypes: string[];
 }
 
 function extractSqlTextAndParams(queryObj: unknown): {
@@ -235,6 +247,14 @@ function createStockHarness(opts?: { companyAllowNegative?: boolean }) {
     lockOrder: [],
     lockEvents: [],
     seqCounter: 0,
+    accounts: [
+      { id: 'acc-1130', code: '1130', subType: 'INVENTORY' },
+      { id: 'acc-5120', code: '5120', subType: 'INVENTORY_ADJ' },
+      { id: 'acc-5110', code: '5110', subType: 'COGS' },
+    ],
+    journalEntries: [],
+    ensured: [],
+    sequenceDocTypes: [],
   };
 
   let balSeq = 0;
@@ -315,6 +335,15 @@ function createStockHarness(opts?: { companyAllowNegative?: boolean }) {
             const runQuery = async () => {
               if (table === companies) {
                 return [state.company];
+              }
+              if (table === accounts) {
+                return state.accounts;
+              }
+              if (table === journalEntries) {
+                return state.journalEntries.filter(
+                  (e) =>
+                    vals.includes(e.sourceDocId) && !e.reversalOfEntryId,
+                );
               }
               if (table === uomConversions) {
                 const [, fromId, toId] = vals as [string, string, string];
@@ -434,13 +463,16 @@ function createStockHarness(opts?: { companyAllowNegative?: boolean }) {
     })),
   } as unknown as OrgService;
   const sequenceService = {
+    ensureSequenceForDate: vi.fn(
+      async (_tx, input: { docType: string; date: string }) => {
+        state.ensured.push(`${input.docType}:${input.date.slice(0, 4)}`);
+      },
+    ),
     nextValue: vi.fn(async (_tx, input: { docType: string }) => {
       state.lockEvents.push('document_sequences');
+      state.sequenceDocTypes.push(input.docType);
       state.seqCounter += 1;
-      const prefix =
-        input.docType === 'STOCK_TRANSFER' || input.docType === 'STKT'
-          ? 'STKT'
-          : 'STKA';
+      const prefix = input.docType;
       return {
         formattedNumber: `${prefix}-RYD-2026-${String(state.seqCounter).padStart(5, '0')}`,
         fiscalYear: 2026,
@@ -449,6 +481,37 @@ function createStockHarness(opts?: { companyAllowNegative?: boolean }) {
     }),
   } as unknown as SequenceService;
 
+  let jeSeq = 0;
+  const postingEngine = {
+    postEntry: vi.fn(async (_tx, input: Record<string, unknown>) => {
+      jeSeq += 1;
+      const row = {
+        id: `je-${jeSeq}`,
+        entryNumber: `JE-RYD-2026-${String(jeSeq).padStart(5, '0')}`,
+        status: 'POSTED',
+        reversalOfEntryId: null,
+        ...input,
+      };
+      state.journalEntries.push(row);
+      return row;
+    }),
+    reverseEntry: vi.fn(async (_tx, input: { entryId: string }) => {
+      jeSeq += 1;
+      const orig = state.journalEntries.find((e) => e.id === input.entryId)!;
+      orig.status = 'REVERSED';
+      const contra = {
+        id: `je-contra-${jeSeq}`,
+        status: 'POSTED',
+        reversalOfEntryId: input.entryId,
+      };
+      state.journalEntries.push(contra);
+      return contra;
+    }),
+  } as unknown as PostingEngineService & {
+    postEntry: ReturnType<typeof vi.fn>;
+    reverseEntry: ReturnType<typeof vi.fn>;
+  };
+
   const stockLedgerService = new StockLedgerService(
     mockDb,
     masterDataService,
@@ -456,6 +519,7 @@ function createStockHarness(opts?: { companyAllowNegative?: boolean }) {
     orgService,
     sequenceService,
     auditService,
+    postingEngine,
   );
 
   const adminCtx: RequestContextData = {
@@ -480,6 +544,8 @@ function createStockHarness(opts?: { companyAllowNegative?: boolean }) {
     mockTx: exec as unknown as ErpTransaction,
     adminCtx,
     auditService,
+    postingEngine,
+    orgService,
     ids: {
       companyId,
       branchRydId,
@@ -789,10 +855,11 @@ describe('StockLedgerService (F17)', () => {
       { reason: 'First reversal' },
     );
     // Verify lock acquisition order on a normal reversal (preLockBalances + recordMovement)
+    // global lock order: voucher rows -> balances -> STKR counter (journal counter last)
     expect(state.lockEvents.slice(0, 3)).toEqual([
       'stock_ledger_entries',
-      'document_sequences',
       'stock_balances',
+      'document_sequences',
     ]);
 
     // Now test the post-preLockBalances re-check against a simulated concurrent reversal
@@ -845,5 +912,864 @@ describe('StockLedgerService (F17)', () => {
 
     // Only the 1 simulated racing reversal should exist — zero duplicate inserts
     expect(state.ledger.length).toBe(ledgerCountBefore + 1);
+  });
+});
+
+/** Invariant: per (warehouse, item) the append-only ledger sums to the balance row (qty and value). */
+function assertLedgerMatchesBalances(state: HarnessState): void {
+  for (const bal of state.balances) {
+    const rows = state.ledger.filter(
+      (e) => e.warehouseId === bal.warehouseId && e.itemId === bal.itemId,
+    );
+    const qty = rows.reduce((a, e) => a + Number(e.qtyDelta), 0);
+    const val = rows.reduce(
+      (a, e) =>
+        a + (Number(e.qtyDelta) > 0 ? Number(e.totalCost) : -Number(e.totalCost)),
+      0,
+    );
+    expect(qty).toBeCloseTo(Number(bal.qtyOnHand), 6);
+    expect(val).toBeCloseTo(Number(bal.totalValue), 4);
+  }
+}
+
+describe('StockLedgerService hardening (Tier 5 / R2 ledger core)', () => {
+  it('B3: a positive stock adjustment posts Dr Inventory / Cr Inventory Adjustment for sum(totalCost) with STOCK_ADJUSTMENT provenance', async () => {
+    const { state, stockLedgerService, postingEngine, adminCtx, ids } =
+      createStockHarness();
+
+    const adj = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'Found stock',
+      lines: [
+        { itemId: ids.itemAId, qtyDelta: '10.000000', unitCost: '100.0000' },
+        { itemId: ids.itemBId, qtyDelta: '4.000000', unitCost: '50.0000' },
+      ],
+    });
+
+    expect(postingEngine.postEntry).toHaveBeenCalledTimes(1);
+    const input = postingEngine.postEntry.mock.calls[0]![1] as {
+      sourceModule: string;
+      sourceDocType: string;
+      sourceDocId: string;
+      sourceDocNumber: string;
+      postingDate: string;
+      branchId: string;
+      lines: Array<{ accountId: string; debit: string; credit: string }>;
+    };
+    expect(input.sourceDocType).toBe('STOCK_ADJUSTMENT');
+    expect(input.sourceModule).toBe('inventory');
+    expect(input.sourceDocId).toBe(adj.voucherId);
+    expect(input.sourceDocNumber).toBe(adj.voucherNumber);
+    expect(input.postingDate).toBe('2026-11-16');
+    expect(input.branchId).toBe(ids.branchRydId);
+    // 10 x 100 + 4 x 50 = 1200 (same inventory account for both items => one Dr line)
+    expect(input.lines).toEqual([
+      expect.objectContaining({ accountId: 'acc-1130', debit: '1200.0000', credit: '0.0000' }),
+      expect.objectContaining({ accountId: 'acc-5120', debit: '0.0000', credit: '1200.0000' }),
+    ]);
+    expect(adj.journalEntryId).toBe('je-1');
+    expect(state.journalEntries).toHaveLength(1);
+    assertLedgerMatchesBalances(state);
+  });
+
+  it('B3: a negative adjustment posts the reverse (Dr Adjustment / Cr Inventory) at the issued cost', async () => {
+    const { stockLedgerService, postingEngine, adminCtx, ids } =
+      createStockHarness();
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-15',
+      reason: 'Seed',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '10.000000', unitCost: '100.0000' }],
+    });
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'Shrinkage',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '-3.000000' }],
+    });
+    const input = postingEngine.postEntry.mock.calls[1]![1] as {
+      lines: Array<{ accountId: string; debit: string; credit: string }>;
+    };
+    expect(input.lines).toEqual([
+      expect.objectContaining({ accountId: 'acc-1130', debit: '0.0000', credit: '300.0000' }),
+      expect.objectContaining({ accountId: 'acc-5120', debit: '300.0000', credit: '0.0000' }),
+    ]);
+  });
+
+  it('B3: transfers post no GL entry (value moves inside Inventory) and stock stays consistent', async () => {
+    const { state, stockLedgerService, postingEngine, adminCtx, ids } =
+      createStockHarness();
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-15',
+      reason: 'Seed',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '10.000000', unitCost: '100.0000' }],
+    });
+    postingEngine.postEntry.mockClear();
+    const transfer = await stockLedgerService.createTransfer(adminCtx, {
+      fromWarehouseId: ids.whAId,
+      toWarehouseId: ids.whBId,
+      postingDate: '2026-11-16',
+      lines: [{ itemId: ids.itemAId, qty: '4.000000' }],
+    });
+    expect(transfer.voucherType).toBe('STOCK_TRANSFER');
+    expect(postingEngine.postEntry).not.toHaveBeenCalled();
+    assertLedgerMatchesBalances(state);
+  });
+
+  it('B3: reversing an adjustment voucher also reverses its journal entry at the reversal date, in the same transaction', async () => {
+    const { state, stockLedgerService, postingEngine, adminCtx, ids } =
+      createStockHarness();
+    const adj = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'Found stock',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '5.000000', unitCost: '20.0000' }],
+    });
+    const rev = await stockLedgerService.reverseVoucherEndpoint(
+      adminCtx,
+      adj.voucherType,
+      adj.voucherId,
+      { reason: 'oops', postingDate: '2026-11-18' },
+    );
+    expect(postingEngine.reverseEntry).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        entryId: adj.journalEntryId,
+        postingDate: '2026-11-18',
+        reason: 'oops',
+      }),
+    );
+    expect(rev.contraJournalEntryId).toMatch(/^je-contra-/);
+    expect(state.journalEntries.find((e) => e.id === adj.journalEntryId)!.status).toBe(
+      'REVERSED',
+    );
+    assertLedgerMatchesBalances(state);
+  });
+
+  it('B2a: the generic reverse endpoint only accepts STOCK_ADJUSTMENT / STOCK_TRANSFER (aliases STKA / STKT); document-owned vouchers get 409', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = createStockHarness();
+    const docVoucher = '00000000-0000-4000-8000-0000000000d1';
+    // pretend a posted delivery note left a stock voucher behind
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'Seed',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '5.000000', unitCost: '10.0000' }],
+    });
+    state.ledger.push({
+      ...state.ledger[0]!,
+      id: 'sle-dn',
+      voucherType: 'DN',
+      voucherId: docVoucher,
+      voucherNumber: 'DN-RYD-2026-00001',
+      qtyDelta: '-1.000000',
+    });
+    const before = state.ledger.length;
+
+    for (const type of ['DN', 'SINV', 'GRN', 'BILL', 'SCN', 'BDN', 'JOB', 'dn', 'SALES_INVOICE']) {
+      await expect(
+        stockLedgerService.reverseVoucherEndpoint(adminCtx, type, docVoucher, {}),
+      ).rejects.toThrow(/source document/);
+    }
+    expect(state.ledger).toHaveLength(before);
+
+    // aliases resolve to the canonical voucher type
+    const adj = state.ledger[0]!;
+    const rev = await stockLedgerService.reverseVoucherEndpoint(
+      adminCtx,
+      'STKA',
+      adj.voucherId,
+      { reason: 'alias' },
+    );
+    expect(rev.voucherType).toBe('STOCK_ADJUSTMENT');
+  });
+
+  it('M1: reversal vouchers draw from the dedicated STKR series and never from the original document series', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = createStockHarness();
+    const adj = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'x',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '5.000000', unitCost: '10.0000' }],
+    });
+    state.sequenceDocTypes.length = 0;
+    state.ensured.length = 0;
+    const rev = await stockLedgerService.reverseVoucherEndpoint(
+      adminCtx,
+      adj.voucherType,
+      adj.voucherId,
+      {},
+    );
+    expect(state.sequenceDocTypes).toEqual(['STKR']);
+    expect(state.ensured).toEqual(['STKR:2026']);
+    expect(rev.voucherNumber).toMatch(/^STKR-/);
+    expect(rev.entries[0]!.voucherNumber).toBe(rev.voucherNumber);
+  });
+
+  it('M1: reverseVoucher called directly by sales/purchasing/vertical callers for any voucher type also uses STKR', async () => {
+    const { state, stockLedgerService, mockTx, adminCtx, ids } =
+      createStockHarness();
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'seed',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '5.000000', unitCost: '10.0000' }],
+    });
+    const docVoucher = '00000000-0000-4000-8000-0000000000d2';
+    await stockLedgerService.recordMovement(mockTx, {
+      companyId: ids.companyId,
+      branchId: ids.branchRydId,
+      warehouseId: ids.whAId,
+      itemId: ids.itemAId,
+      voucherType: 'SINV',
+      voucherId: docVoucher,
+      voucherNumber: 'SINV-RYD-2026-00007',
+      postingDate: '2026-11-16',
+      qtyDelta: '-2.000000',
+      createdByUserId: ids.userId,
+    });
+    state.sequenceDocTypes.length = 0;
+    const rev = await stockLedgerService.reverseVoucher(mockTx, {
+      companyId: ids.companyId,
+      voucherType: 'SINV',
+      voucherId: docVoucher,
+      actorUserId: ids.userId,
+    });
+    expect(state.sequenceDocTypes).toEqual(['STKR']);
+    expect(rev.voucherNumber).toMatch(/^STKR-/);
+    // a document-owned voucher never triggers a stock-adjustment journal reversal
+    expect(rev.contraJournalEntryId).toBeNull();
+    assertLedgerMatchesBalances(state);
+  });
+
+  it('lock order: balances -> STKR counter -> the adjustment journal reversal LAST (journal counter is always the last lock)', async () => {
+    const { state, stockLedgerService, postingEngine, adminCtx, ids } =
+      createStockHarness();
+    const adj = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'x',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '5.000000', unitCost: '10.0000' }],
+    });
+    const events: string[] = [];
+    postingEngine.reverseEntry.mockImplementationOnce(async () => {
+      events.push('reverseEntry');
+      return { id: 'je-contra-x' };
+    });
+    state.lockEvents.length = 0;
+    const origPush = state.lockEvents.push.bind(state.lockEvents);
+    state.lockEvents.push = ((...items: string[]) => {
+      events.push(...items);
+      return origPush(...items);
+    }) as typeof state.lockEvents.push;
+    await stockLedgerService.reverseVoucherEndpoint(adminCtx, adj.voucherType, adj.voucherId, {});
+    // (recordMovement re-takes the already-held balance lock, hence the second stock_balances)
+    expect(events.slice(0, 3)).toEqual(['stock_ledger_entries', 'stock_balances', 'document_sequences']);
+    expect(events.at(-1)).toBe('reverseEntry');
+    expect(events.indexOf('document_sequences')).toBeLessThan(events.indexOf('reverseEntry'));
+  });
+
+  it('M7: adjustments and transfers provision the STKA / STKT counter for the posting year before consuming it', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = createStockHarness();
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2027-01-03',
+      reason: 'new year',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '5.000000', unitCost: '10.0000' }],
+    });
+    await stockLedgerService.createTransfer(adminCtx, {
+      fromWarehouseId: ids.whAId,
+      toWarehouseId: ids.whBId,
+      postingDate: '2027-01-04',
+      lines: [{ itemId: ids.itemAId, qty: '1.000000' }],
+    });
+    expect(state.ensured).toEqual(['STKA:2027', 'STKT:2027']);
+  });
+
+  it('M2: reversing a partially consumed receipt is rejected (409) and leaves balance and ledger untouched', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = createStockHarness();
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-15',
+      reason: 'GRN1',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '10.000000', unitCost: '1.0000' }],
+    });
+    const grn2 = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-15',
+      reason: 'GRN2',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '10.000000', unitCost: '100.0000' }],
+    });
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'consume 9 at MWA 50.50',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '-9.000000' }],
+    });
+    const bal = state.balances.find((b) => b.itemId === ids.itemAId)!;
+    expect(bal.qtyOnHand).toBe('11.000000');
+    expect(bal.totalValue).toBe('555.5000');
+    const snapshot = { ...bal };
+    const ledgerBefore = state.ledger.length;
+
+    // 11 left >= 10 received so qty stays positive, but the value (555.50 - 1000) would be negative
+    await expect(
+      stockLedgerService.reverseVoucherEndpoint(adminCtx, grn2.voucherType, grn2.voucherId, {}),
+    ).rejects.toThrow(ConflictException);
+    expect(state.balances.find((b) => b.itemId === ids.itemAId)).toMatchObject({
+      qtyOnHand: snapshot.qtyOnHand,
+      totalValue: snapshot.totalValue,
+      avgUnitCost: snapshot.avgUnitCost,
+    });
+    expect(state.ledger).toHaveLength(ledgerBefore);
+    assertLedgerMatchesBalances(state);
+  });
+
+  it('M2: reversing a receipt whose stock is gone is rejected (409) even for items that allow negative stock', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = createStockHarness();
+    const rcpt = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-15',
+      reason: 'receipt',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '10.000000', unitCost: '25.0000' }],
+    });
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'consume 8',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '-8.000000' }],
+    });
+    await expect(
+      stockLedgerService.reverseVoucherEndpoint(adminCtx, rcpt.voucherType, rcpt.voucherId, {}),
+    ).rejects.toThrow(/partially consumed/);
+    const bal = state.balances.find((b) => b.itemId === ids.itemNegId)!;
+    expect(bal.qtyOnHand).toBe('2.000000');
+    expect(bal.totalValue).toBe('50.0000');
+    assertLedgerMatchesBalances(state);
+  });
+
+  it('M2: reversing an untouched receipt zeroes qty, avg and value exactly and keeps ledger == balance', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = createStockHarness();
+    const rcpt = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-15',
+      reason: 'receipt',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '7.000000', unitCost: '33.3333' }],
+    });
+    await stockLedgerService.reverseVoucherEndpoint(adminCtx, rcpt.voucherType, rcpt.voucherId, {});
+    const bal = state.balances.find((b) => b.itemId === ids.itemAId)!;
+    expect(bal).toMatchObject({ qtyOnHand: '0.000000', avgUnitCost: '0.0000', totalValue: '0.0000' });
+    assertLedgerMatchesBalances(state);
+  });
+
+  it('M2: depletion takes out the exact remaining value (positive total_cost) so the ledger sum equals the balance', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = createStockHarness();
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-15',
+      reason: 'seed',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '3.000000', unitCost: '33.3333' }],
+    });
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'issue 1',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '-1.000000' }],
+    });
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-17',
+      reason: 'issue the rest',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '-2.000000' }],
+    });
+    const last = state.ledger[state.ledger.length - 1]!;
+    expect(Number(last.totalCost)).toBeGreaterThan(0);
+    expect(state.balances.find((b) => b.itemId === ids.itemAId)).toMatchObject({
+      qtyOnHand: '0.000000',
+      totalValue: '0.0000',
+    });
+    assertLedgerMatchesBalances(state);
+  });
+
+  it('M2/M4: a receipt that recovers from negative stock at the carrying cost leaves ledger == balance', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = createStockHarness();
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-15',
+      reason: 'seed 3 @ 10',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '3.000000', unitCost: '10.0000' }],
+    });
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'issue 5 (2 uncovered)',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '-5.000000' }],
+    });
+    expect(state.balances.find((b) => b.itemId === ids.itemNegId)).toMatchObject({
+      qtyOnHand: '-2.000000',
+      totalValue: '-20.0000',
+    });
+    // a cheaper receipt used to be rejected (422); it now recovers with a true-up (see the
+    // "M4" tests below). A receipt at the carrying cost recovers cleanly too:
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-17',
+      reason: 'receipt 5 @ 10',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '5.000000', unitCost: '10.0000' }],
+    });
+    assertLedgerMatchesBalances(state);
+  });
+
+  it('m3: a stock reversal dated before the original posting date is rejected (422) without consuming STKR', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = createStockHarness();
+    const adj = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'x',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '5.000000', unitCost: '10.0000' }],
+    });
+    state.sequenceDocTypes.length = 0;
+    await expect(
+      stockLedgerService.reverseVoucherEndpoint(adminCtx, adj.voucherType, adj.voucherId, {
+        postingDate: '2026-01-02',
+      }),
+    ).rejects.toThrow(/cannot precede the original posting date/);
+    expect(state.sequenceDocTypes).toHaveLength(0);
+    await expect(
+      stockLedgerService.reverseVoucherEndpoint(adminCtx, adj.voucherType, adj.voucherId, {
+        postingDate: '2026-11-16',
+      }),
+    ).resolves.toBeDefined();
+  });
+
+  it('DTO: adjustment and transfer line arrays are bounded', async () => {
+    const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    const adjLines = Array.from({ length: MAX_STOCK_VOUCHER_LINES + 1 }, (_, i) => ({
+      itemId: uuid(i + 1),
+      qtyDelta: '1',
+    }));
+    expect(
+      stockAdjustmentSchema.safeParse({
+        warehouseId: uuid(9000),
+        postingDate: '2026-11-16',
+        reason: 'bulk',
+        lines: adjLines,
+      }).success,
+    ).toBe(false);
+    expect(
+      stockTransferSchema.safeParse({
+        fromWarehouseId: uuid(9000),
+        toWarehouseId: uuid(9001),
+        postingDate: '2026-11-16',
+        lines: adjLines.map((l) => ({ itemId: l.itemId, qty: '1' })),
+      }).success,
+    ).toBe(false);
+    expect(
+      stockAdjustmentSchema.safeParse({
+        warehouseId: uuid(9000),
+        postingDate: '2026-11-16',
+        reason: 'ok',
+        lines: adjLines.slice(0, 5),
+      }).success,
+    ).toBe(true);
+  });
+});
+
+/** GL balance (debit - credit) of one account across every journal posted through the harness. */
+function glBalance(state: HarnessState, accountId: string): number {
+  let net = 0;
+  for (const je of state.journalEntries) {
+    const lines = (je.lines ?? []) as Array<{
+      accountId: string;
+      debit: string;
+      credit: string;
+    }>;
+    for (const l of lines) {
+      if (l.accountId === accountId) {
+        net += Number(l.debit) - Number(l.credit);
+      }
+    }
+  }
+  return net;
+}
+
+function totalStockValue(state: HarnessState): number {
+  return state.balances.reduce((a, b) => a + Number(b.totalValue), 0);
+}
+
+describe('StockLedgerService global lock order (R2 M3)', () => {
+  it('createAdjustment locks balances BEFORE the STKA counter, and the journal counter (postEntry) comes last', async () => {
+    const { state, stockLedgerService, postingEngine, adminCtx, ids } =
+      createStockHarness();
+    const events: string[] = [];
+    const origPush = state.lockEvents.push.bind(state.lockEvents);
+    state.lockEvents.push = ((...items: string[]) => {
+      events.push(...items);
+      return origPush(...items);
+    }) as typeof state.lockEvents.push;
+    postingEngine.postEntry.mockImplementationOnce(async (_tx, input) => {
+      events.push('journal_counter');
+      return { id: 'je-x', entryNumber: 'JE-X', ...(input as object) };
+    });
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'order',
+      lines: [
+        { itemId: ids.itemAId, qtyDelta: '5.000000', unitCost: '10.0000' },
+        { itemId: ids.itemBId, qtyDelta: '5.000000', unitCost: '10.0000' },
+      ],
+    });
+    // both balances are locked before the STKA counter; the journal counter is the last lock
+    expect(events.slice(0, 3)).toEqual([
+      'stock_balances',
+      'stock_balances',
+      'document_sequences',
+    ]);
+    expect(events.at(-1)).toBe('journal_counter');
+    expect(events.indexOf('document_sequences')).toBeLessThan(
+      events.indexOf('journal_counter'),
+    );
+  });
+
+  it('createTransfer locks both warehouses balances BEFORE the STKT counter', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = createStockHarness();
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-15',
+      reason: 'seed',
+      lines: [{ itemId: ids.itemAId, qtyDelta: '10.000000', unitCost: '10.0000' }],
+    });
+    state.lockEvents.length = 0;
+    await stockLedgerService.createTransfer(adminCtx, {
+      fromWarehouseId: ids.whAId,
+      toWarehouseId: ids.whBId,
+      postingDate: '2026-11-16',
+      lines: [{ itemId: ids.itemAId, qty: '4.000000' }],
+    });
+    expect(state.lockEvents.slice(0, 3)).toEqual([
+      'stock_balances',
+      'stock_balances',
+      'document_sequences',
+    ]);
+  });
+
+  it('reverseVoucher pre-locks the voucher balances before the STKR counter for document-owned vouchers too (caller reverses its journal afterwards)', async () => {
+    const { state, stockLedgerService, mockTx, ids } = createStockHarness();
+    const docVoucher = '00000000-0000-4000-8000-0000000000e1';
+    await stockLedgerService.recordMovement(mockTx, {
+      companyId: ids.companyId,
+      branchId: ids.branchRydId,
+      warehouseId: ids.whAId,
+      itemId: ids.itemAId,
+      voucherType: 'GRN',
+      voucherId: docVoucher,
+      voucherNumber: 'GRN-1',
+      postingDate: '2026-11-16',
+      qtyDelta: '3.000000',
+      unitCost: '10.0000',
+      exactTotalCost: '30.0000',
+      createdByUserId: ids.userId,
+    });
+    state.lockEvents.length = 0;
+    await stockLedgerService.reverseVoucher(mockTx, {
+      companyId: ids.companyId,
+      voucherType: 'GRN',
+      voucherId: docVoucher,
+      actorUserId: ids.userId,
+    });
+    expect(state.lockEvents.slice(0, 3)).toEqual([
+      'stock_ledger_entries',
+      'stock_balances',
+      'document_sequences',
+    ]);
+  });
+});
+
+describe('StockLedgerService negative-stock recovery true-up (R2 M4)', () => {
+  /** itemNeg in whA: +3 @ 10, then issue 5 => -2 qty / -20.00 value (2 units uncovered at 10). */
+  async function negativePosition() {
+    const h = createStockHarness();
+    await h.stockLedgerService.createAdjustment(h.adminCtx, {
+      warehouseId: h.ids.whAId,
+      postingDate: '2026-11-15',
+      reason: 'seed 3 @ 10',
+      lines: [{ itemId: h.ids.itemNegId, qtyDelta: '3.000000', unitCost: '10.0000' }],
+    });
+    await h.stockLedgerService.createAdjustment(h.adminCtx, {
+      warehouseId: h.ids.whAId,
+      postingDate: '2026-11-16',
+      reason: 'issue 5 (2 uncovered)',
+      lines: [{ itemId: h.ids.itemNegId, qtyDelta: '-5.000000' }],
+    });
+    expect(
+      h.state.balances.find((b) => b.itemId === h.ids.itemNegId),
+    ).toMatchObject({ qtyOnHand: '-2.000000', totalValue: '-20.0000' });
+    return h;
+  }
+
+  it('s11 shape: a cheaper receipt 5 @ 2 recovers to qty 3 / value 6.00 (3 x 2), true-up folded into the entry and posted Cr COGS', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = await negativePosition();
+    const res = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-17',
+      reason: 'cheap receipt 5 @ 2',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '5.000000', unitCost: '2.0000' }],
+    });
+    expect(
+      state.balances.find((b) => b.itemId === ids.itemNegId),
+    ).toMatchObject({
+      qtyOnHand: '3.000000',
+      totalValue: '6.0000',
+      avgUnitCost: '2.0000',
+    });
+    // entry: own cost 10.00 + 16.00 true-up (the 2 uncovered units were costed 20.00, true cost 4.00)
+    expect(res.entries[0]).toMatchObject({
+      qtyDelta: '5.000000',
+      unitCost: '2.0000',
+      totalCost: '26.0000',
+      revaluationAmount: '16.0000',
+    });
+    assertLedgerMatchesBalances(state);
+    // GL: Dr Inventory 26 / Cr Inventory Adjustment 10 / Cr COGS 16
+    const lines = (state.journalEntries.at(-1)!.lines as Array<{
+      accountId: string;
+      debit: string;
+      credit: string;
+    }>);
+    expect(lines).toEqual([
+      expect.objectContaining({ accountId: 'acc-1130', debit: '26.0000', credit: '0.0000' }),
+      expect.objectContaining({ accountId: 'acc-5120', debit: '0.0000', credit: '10.0000' }),
+      expect.objectContaining({ accountId: 'acc-5110', debit: '0.0000', credit: '16.0000' }),
+    ]);
+    // GL inventory == stock value
+    expect(glBalance(state, 'acc-1130')).toBeCloseTo(totalStockValue(state), 4);
+  });
+
+  it('a receipt that brings the position exactly to zero clears the value to 0.00 (avg 0)', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = await negativePosition();
+    const res = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-17',
+      reason: 'receipt 2 @ 4',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '2.000000', unitCost: '4.0000' }],
+    });
+    expect(
+      state.balances.find((b) => b.itemId === ids.itemNegId),
+    ).toMatchObject({ qtyOnHand: '0.000000', totalValue: '0.0000', avgUnitCost: '0.0000' });
+    expect(res.entries[0]).toMatchObject({ totalCost: '20.0000', revaluationAmount: '12.0000' });
+    assertLedgerMatchesBalances(state);
+    expect(glBalance(state, 'acc-1130')).toBeCloseTo(totalStockValue(state), 4);
+  });
+
+  it('a dearer receipt re-prices the other way: Dr COGS / Cr Inventory for the under-costed shortfall', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = await negativePosition();
+    const res = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-17',
+      reason: 'dear receipt 5 @ 12',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '5.000000', unitCost: '12.0000' }],
+    });
+    // 3 units on hand valued at the incoming 12 = 36.00; carried -20 + own cost 60 = 40 -> true-up -4
+    expect(
+      state.balances.find((b) => b.itemId === ids.itemNegId),
+    ).toMatchObject({ qtyOnHand: '3.000000', totalValue: '36.0000', avgUnitCost: '12.0000' });
+    expect(res.entries[0]).toMatchObject({ totalCost: '56.0000', revaluationAmount: '-4.0000' });
+    const lines = state.journalEntries.at(-1)!.lines as Array<{
+      accountId: string;
+      debit: string;
+      credit: string;
+    }>;
+    expect(lines).toEqual([
+      expect.objectContaining({ accountId: 'acc-1130', debit: '56.0000', credit: '0.0000' }),
+      expect.objectContaining({ accountId: 'acc-5120', debit: '0.0000', credit: '60.0000' }),
+      expect.objectContaining({ accountId: 'acc-5110', debit: '4.0000', credit: '0.0000' }),
+    ]);
+    assertLedgerMatchesBalances(state);
+    expect(glBalance(state, 'acc-1130')).toBeCloseTo(totalStockValue(state), 4);
+  });
+
+  it('an inflow that leaves the position still negative is a plain addition (no true-up)', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = await negativePosition();
+    const res = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-17',
+      reason: 'receipt 1 @ 2',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '1.000000', unitCost: '2.0000' }],
+    });
+    expect(res.entries[0]).toMatchObject({ totalCost: '2.0000', revaluationAmount: '0.0000' });
+    expect(
+      state.balances.find((b) => b.itemId === ids.itemNegId),
+    ).toMatchObject({ qtyOnHand: '-1.000000', totalValue: '-18.0000' });
+    assertLedgerMatchesBalances(state);
+  });
+
+  it('reversing the consumed recovery receipt keeps the 409 (partially consumed), a different case from the true-up', async () => {
+    const { state, stockLedgerService, adminCtx, ids } = await negativePosition();
+    const rec = await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-17',
+      reason: 'cheap receipt 5 @ 2',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '5.000000', unitCost: '2.0000' }],
+    });
+    await expect(
+      stockLedgerService.reverseVoucherEndpoint(adminCtx, rec.voucherType, rec.voucherId, {}),
+    ).rejects.toThrow(/partially consumed/);
+    assertLedgerMatchesBalances(state);
+  });
+
+  it('a transfer into a negative location re-prices the destination and posts the true-up journal (Dr COGS / Cr Inventory), reversible with its journal', async () => {
+    const { state, stockLedgerService, postingEngine, adminCtx, ids } =
+      createStockHarness();
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whAId,
+      postingDate: '2026-11-15',
+      reason: 'seed A 10 @ 10',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '10.000000', unitCost: '10.0000' }],
+    });
+    // whB oversold by 2 at zero carrying cost (never received anything)
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whBId,
+      postingDate: '2026-11-15',
+      reason: 'issue 2 from empty B',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '-2.000000' }],
+    });
+    postingEngine.postEntry.mockClear();
+    const tr = await stockLedgerService.createTransfer(adminCtx, {
+      fromWarehouseId: ids.whAId,
+      toWarehouseId: ids.whBId,
+      postingDate: '2026-11-16',
+      lines: [{ itemId: ids.itemNegId, qty: '5.000000' }],
+    });
+    const destBal = state.balances.find(
+      (b) => b.warehouseId === ids.whBId && b.itemId === ids.itemNegId,
+    )!;
+    expect(destBal).toMatchObject({ qtyOnHand: '3.000000', totalValue: '30.0000' });
+    expect(postingEngine.postEntry).toHaveBeenCalledTimes(1);
+    const input = postingEngine.postEntry.mock.calls[0]![1] as {
+      sourceDocType: string;
+      lines: Array<{ accountId: string; debit: string; credit: string }>;
+    };
+    expect(input.sourceDocType).toBe('STOCK_TRANSFER');
+    expect(input.lines).toEqual([
+      expect.objectContaining({ accountId: 'acc-1130', debit: '0.0000', credit: '20.0000' }),
+      expect.objectContaining({ accountId: 'acc-5110', debit: '20.0000', credit: '0.0000' }),
+    ]);
+    expect(tr.journalEntryId).toBeTruthy();
+    assertLedgerMatchesBalances(state);
+
+    // the transfer journal is reversed together with its stock when the voucher is reversed
+    // (possible once the destination holds enough stock again)
+    await stockLedgerService.createAdjustment(adminCtx, {
+      warehouseId: ids.whBId,
+      postingDate: '2026-11-17',
+      reason: 'restock B 10 @ 3',
+      lines: [{ itemId: ids.itemNegId, qtyDelta: '10.000000', unitCost: '3.0000' }],
+    });
+    postingEngine.reverseEntry.mockClear();
+    await stockLedgerService.reverseVoucherEndpoint(adminCtx, 'STOCK_TRANSFER', tr.voucherId, {});
+    expect(postingEngine.reverseEntry).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ entryId: tr.journalEntryId }),
+    );
+    assertLedgerMatchesBalances(state);
+  });
+});
+
+describe('StockLedgerService reversal rounding residue (R2 m9)', () => {
+  async function receiptWithDrift(drift: string) {
+    const h = createStockHarness();
+    const voucherId = '00000000-0000-4000-8000-0000000000f1';
+    await h.stockLedgerService.recordMovement(h.mockTx, {
+      companyId: h.ids.companyId,
+      branchId: h.ids.branchRydId,
+      warehouseId: h.ids.whAId,
+      itemId: h.ids.itemAId,
+      voucherType: 'GRN',
+      voucherId,
+      voucherNumber: 'GRN-1',
+      postingDate: '2026-11-16',
+      qtyDelta: '10.000000',
+      unitCost: '10.0000',
+      exactTotalCost: '100.0000',
+      createdByUserId: h.ids.userId,
+    });
+    // moving-average rounding residue accumulated on the balance
+    const bal = h.state.balances.find((b) => b.itemId === h.ids.itemAId)!;
+    bal.totalValue = drift;
+    return { ...h, voucherId };
+  }
+
+  it('absorbs a residue of 0.0040 into the reversal entry (qty zero, value zero) and reports the GL correction lines', async () => {
+    const { state, stockLedgerService, mockTx, ids, voucherId } =
+      await receiptWithDrift('100.0040');
+    const rev = await stockLedgerService.reverseVoucher(mockTx, {
+      companyId: ids.companyId,
+      voucherType: 'GRN',
+      voucherId,
+      actorUserId: ids.userId,
+    });
+    expect(
+      state.balances.find((b) => b.itemId === ids.itemAId),
+    ).toMatchObject({ qtyOnHand: '0.000000', totalValue: '0.0000', avgUnitCost: '0.0000' });
+    expect(rev.entries[0]).toMatchObject({
+      qtyDelta: '-10.000000',
+      totalCost: '100.0040',
+      revaluationAmount: '-0.0040',
+      isReversal: true,
+    });
+    // value leaves Inventory: Cr Inventory 0.0040 / Dr Inventory Adjustment 0.0040 on the contra
+    expect(rev.journalAdjustmentLines).toEqual([
+      expect.objectContaining({ accountId: 'acc-1130', debit: '0.0000', credit: '0.0040' }),
+      expect.objectContaining({ accountId: 'acc-5120', debit: '0.0040', credit: '0.0000' }),
+    ]);
+  });
+
+  it('absorbs a negative residue the other way', async () => {
+    const { state, stockLedgerService, mockTx, ids, voucherId } =
+      await receiptWithDrift('99.9960');
+    const rev = await stockLedgerService.reverseVoucher(mockTx, {
+      companyId: ids.companyId,
+      voucherType: 'GRN',
+      voucherId,
+      actorUserId: ids.userId,
+    });
+    expect(
+      state.balances.find((b) => b.itemId === ids.itemAId),
+    ).toMatchObject({ qtyOnHand: '0.000000', totalValue: '0.0000' });
+    expect(rev.entries[0]).toMatchObject({ totalCost: '99.9960', revaluationAmount: '0.0040' });
+    expect(rev.journalAdjustmentLines).toEqual([
+      expect.objectContaining({ accountId: 'acc-1130', debit: '0.0040', credit: '0.0000' }),
+      expect.objectContaining({ accountId: 'acc-5120', debit: '0.0000', credit: '0.0040' }),
+    ]);
+  });
+
+  it('still rejects (409) a leftover value above the tolerance and leaves no reversal behind', async () => {
+    const { state, stockLedgerService, mockTx, ids, voucherId } =
+      await receiptWithDrift('100.0500');
+    const before = state.ledger.length;
+    await expect(
+      stockLedgerService.reverseVoucher(mockTx, {
+        companyId: ids.companyId,
+        voucherType: 'GRN',
+        voucherId,
+        actorUserId: ids.userId,
+      }),
+    ).rejects.toThrow(ConflictException);
+    expect(state.ledger).toHaveLength(before);
+  });
+
+  it('an exact reversal reports no correction lines', async () => {
+    const { stockLedgerService, mockTx, ids, voucherId } = await receiptWithDrift('100.0000');
+    const rev = await stockLedgerService.reverseVoucher(mockTx, {
+      companyId: ids.companyId,
+      voucherType: 'GRN',
+      voucherId,
+      actorUserId: ids.userId,
+    });
+    expect(rev.journalAdjustmentLines).toEqual([]);
+    expect(rev.entries[0]).toMatchObject({ revaluationAmount: '0.0000' });
   });
 });

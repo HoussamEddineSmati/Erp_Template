@@ -33,6 +33,7 @@ import {
   requestContextStorage,
 } from '../context/request-context';
 import { DRIZZLE_DB, type ErpDatabase } from '../db/drizzle.tokens';
+import { getJwtAccessSecret } from '../config/env';
 import { IS_PUBLIC_KEY } from '../decorators/public.decorator';
 
 export interface AccessTokenPayload {
@@ -41,13 +42,9 @@ export interface AccessTokenPayload {
   email: string;
 }
 
-export function getJwtAccessSecret(): string {
-  return process.env.JWT_ACCESS_SECRET ?? 'dev_erp_jwt_access_secret_change_me';
-}
-
-export function getJwtRefreshSecret(): string {
-  return process.env.JWT_REFRESH_SECRET ?? 'dev_erp_jwt_refresh_secret_change_me';
-}
+// Re-exported for backwards compatibility; the secret resolution lives in common/config/env.ts
+// (no hardcoded fallback in production, boot-time validation in main.ts).
+export { getJwtAccessSecret };
 
 function readHeader(
   req: Request,

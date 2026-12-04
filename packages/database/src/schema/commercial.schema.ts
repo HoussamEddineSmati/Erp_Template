@@ -108,6 +108,9 @@ export const salesDocuments = pgTable(
     paidAmount: numeric('paid_amount', { precision: 19, scale: 4 })
       .notNull()
       .default('0.0000'),
+    creditedAmount: numeric('credited_amount', { precision: 19, scale: 4 })
+      .notNull()
+      .default('0'),
     qrPayload: text('qr_payload'),
     journalEntryId: uuid('journal_entry_id').references(
       () => journalEntries.id,
@@ -139,6 +142,8 @@ export const salesDocuments = pgTable(
   (t) => [
     uniqueIndex('uq_sales_docs_company_no').on(t.companyId, t.docNumber),
     index('idx_sales_docs_partner').on(t.companyId, t.partnerId, t.docType),
+    // child lookups (credit note -> invoice, invoice -> delivery, ...): listPostedChildren
+    index('idx_sales_docs_source').on(t.companyId, t.sourceDocumentId, t.status),
     index('idx_sales_docs_branch_status').on(
       t.companyId,
       t.branchId,
@@ -237,6 +242,9 @@ export const purchaseDocuments = pgTable(
     paidAmount: numeric('paid_amount', { precision: 19, scale: 4 })
       .notNull()
       .default('0.0000'),
+    creditedAmount: numeric('credited_amount', { precision: 19, scale: 4 })
+      .notNull()
+      .default('0'),
     journalEntryId: uuid('journal_entry_id').references(
       () => journalEntries.id,
       { onDelete: 'restrict' },
@@ -267,6 +275,12 @@ export const purchaseDocuments = pgTable(
   (t) => [
     uniqueIndex('uq_purchase_docs_company_no').on(t.companyId, t.docNumber),
     index('idx_purchase_docs_partner').on(t.companyId, t.partnerId, t.docType),
+    // child lookups (debit note -> bill, bill -> receipt, ...): listPostedChildren
+    index('idx_purchase_docs_source').on(
+      t.companyId,
+      t.sourceDocumentId,
+      t.status,
+    ),
     index('idx_purchase_docs_branch_status').on(
       t.companyId,
       t.branchId,

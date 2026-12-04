@@ -66,6 +66,39 @@ const SAMPLE_VERTICAL_PERMISSIONS = [
   'verticals:job_order:reverse',
 ] as const;
 
+const SEED_DOC_TYPES_V1 = [
+  'SQ',
+  'SO',
+  'DN',
+  'SINV',
+  'SCN',
+  'PO',
+  'GRN',
+  'BILL',
+  'BDN',
+  'PAY',
+  'JE',
+  'STKA',
+  'STKT',
+  'JOB',
+] as const;
+const SEED_DOC_TYPES_ADDED = ['STKR'] as const;
+
+/** Every gapless document counter provisioned for each branch / fiscal year by the seed. */
+export const SEED_DOC_TYPES: readonly string[] = [
+  ...SEED_DOC_TYPES_V1,
+  ...SEED_DOC_TYPES_ADDED,
+];
+
+/**
+ * Permissions deliberately withheld from a role even though one of its wildcard patterns would
+ * match. `accounting:journal:post_control` (manual journals on AR/AP/Inventory/GRNI control
+ * accounts, R2 m1) is granted to ADMIN (via *:*:*) and FINANCE_MANAGER only.
+ */
+const ROLE_PERMISSION_EXCLUSIONS: Readonly<Record<string, readonly string[]>> = {
+  ACCOUNTANT: ['accounting:journal:post_control'],
+};
+
 const CORE_PERMISSION_ID_GROUP = '10000008';
 const SAMPLE_VERTICAL_PERMISSION_ID_GROUP = '10000024';
 
@@ -104,6 +137,80 @@ export function buildSampleVerticalPermissionRows(): PermissionSeedRow[] {
   return SAMPLE_VERTICAL_PERMISSIONS.map((code, idx) =>
     toPermissionRow(code, seedUuid(SAMPLE_VERTICAL_PERMISSION_ID_GROUP, idx + 1)),
   );
+}
+
+/** Role -> permission wildcard patterns granted by the seed. */
+export const ROLE_PERMISSION_PATTERNS: Readonly<Record<string, readonly string[]>> = {
+  ADMIN: ['*:*:*'],
+  FINANCE_MANAGER: [
+    'org:*:read',
+    'accounting:*:*',
+    'treasury:*:*',
+    'sales:invoice:*',
+    'purchasing:order:read',
+    'purchasing:order:approve',
+    'purchasing:bill:*',
+    'audit:log:read',
+    'master_data:*:read',
+    'printing:document:render',
+  ],
+  ACCOUNTANT: [
+    'org:*:read',
+    'accounting:*:*',
+    'treasury:*:*',
+    'sales:invoice:read',
+    'sales:invoice:post',
+    'sales:invoice:print',
+    'purchasing:bill:read',
+    'purchasing:bill:post',
+    'master_data:*:read',
+    'printing:document:render',
+  ],
+  INVENTORY_MANAGER: [
+    'inventory:*:*',
+    'master_data:*:*',
+    'purchasing:receipt:*',
+    'sales:delivery:*',
+  ],
+  SALES_USER: [
+    'sales:*:*',
+    'master_data:partner:*',
+    'master_data:item:read',
+    'master_data:uom:read',
+    'master_data:price_list:read',
+    'inventory:warehouse:read',
+    'inventory:ledger:read',
+    'printing:document:render',
+  ],
+  PURCHASING_USER: [
+    'purchasing:*:*',
+    'master_data:partner:*',
+    'master_data:item:read',
+    'master_data:uom:read',
+    'inventory:warehouse:read',
+    'inventory:ledger:read',
+  ],
+  BRANCH_CLERK: [
+    'sales:quotation:read',
+    'sales:quotation:create',
+    'sales:order:read',
+    'sales:order:create',
+    'sales:invoice:read',
+    'sales:invoice:create',
+    'sales:invoice:print',
+    'master_data:partner:read',
+    'master_data:item:read',
+    'inventory:ledger:read',
+    'printing:document:render',
+  ],
+};
+
+/** True when the seeded `role` is granted permission `code` (patterns minus explicit exclusions). */
+export function roleGrantsPermission(role: string, code: string): boolean {
+  if ((ROLE_PERMISSION_EXCLUSIONS[role] ?? []).includes(code)) {
+    return false;
+  }
+  return hasPermission(ROLE_PERMISSION_PATTERNS[role] ?? [], code);
 }
 
 export async function seedDatabase(providedDb?: ErpDatabase): Promise<void> {
@@ -415,78 +522,11 @@ async function runSeed(db: ErpDatabase): Promise<void> {
       ])
       .onConflictDoNothing();
 
-    // Role -> Permission mappings
-    const rolePatterns: Record<keyof typeof roleIds, readonly string[]> = {
-      ADMIN: ['*:*:*'],
-      FINANCE_MANAGER: [
-        'org:*:read',
-        'accounting:*:*',
-        'treasury:*:*',
-        'sales:invoice:*',
-        'purchasing:order:read',
-        'purchasing:order:approve',
-        'purchasing:bill:*',
-        'audit:log:read',
-        'master_data:*:read',
-        'printing:document:render',
-      ],
-      ACCOUNTANT: [
-        'org:*:read',
-        'accounting:*:*',
-        'treasury:*:*',
-        'sales:invoice:read',
-        'sales:invoice:post',
-        'sales:invoice:print',
-        'purchasing:bill:read',
-        'purchasing:bill:post',
-        'master_data:*:read',
-        'printing:document:render',
-      ],
-      INVENTORY_MANAGER: [
-        'inventory:*:*',
-        'master_data:*:*',
-        'purchasing:receipt:*',
-        'sales:delivery:*',
-      ],
-      SALES_USER: [
-        'sales:*:*',
-        'master_data:partner:*',
-        'master_data:item:read',
-        'master_data:uom:read',
-        'master_data:price_list:read',
-        'inventory:warehouse:read',
-        'inventory:ledger:read',
-        'printing:document:render',
-      ],
-      PURCHASING_USER: [
-        'purchasing:*:*',
-        'master_data:partner:*',
-        'master_data:item:read',
-        'master_data:uom:read',
-        'inventory:warehouse:read',
-        'inventory:ledger:read',
-      ],
-      BRANCH_CLERK: [
-        'sales:quotation:read',
-        'sales:quotation:create',
-        'sales:order:read',
-        'sales:order:create',
-        'sales:invoice:read',
-        'sales:invoice:create',
-        'sales:invoice:print',
-        'master_data:partner:read',
-        'master_data:item:read',
-        'inventory:ledger:read',
-        'printing:document:render',
-      ],
-    };
-
+    // Role -> Permission mappings: see ROLE_PERMISSION_PATTERNS / ROLE_PERMISSION_EXCLUSIONS
     const rpRows: Array<{ roleId: string; permissionId: string }> = [];
-    for (const [roleKey, patterns] of Object.entries(rolePatterns) as Array<
-      [keyof typeof roleIds, readonly string[]]
-    >) {
+    for (const roleKey of Object.keys(roleIds) as Array<keyof typeof roleIds>) {
       for (const perm of persistedPermissions) {
-        if (hasPermission(patterns, perm.code)) {
+        if (roleGrantsPermission(roleKey, perm.code)) {
           rpRows.push({
             roleId: roleIds[roleKey],
             permissionId: perm.id,
@@ -879,29 +919,31 @@ async function runSeed(db: ErpDatabase): Promise<void> {
       .onConflictDoNothing();
 
     // 16. Document Sequences for Both RYD & JED (FY2026)
-    const seqDocTypes = [
-      'SQ',
-      'SO',
-      'DN',
-      'SINV',
-      'SCN',
-      'PO',
-      'GRN',
-      'BILL',
-      'BDN',
-      'PAY',
-      'JE',
-      'STKA',
-      'STKT',
-      'JOB',
-    ] as const;
-
+    // The first 14 doc types keep their historical deterministic IDs (group 10000021, sequential);
+    // doc types added later (STKR = dedicated stock-reversal series, R2 M1) use a separate ID
+    // range so existing IDs never shift. Mirror of STANDARD_DOC_TYPES in the API's sequences service
+    // (asserted equal by apps/api spec).
     const seqRows: Array<typeof documentSequences.$inferInsert> = [];
     let seqCounter = 1;
     for (const branchId of [branchRydId, branchJedId]) {
-      for (const docType of seqDocTypes) {
+      for (const docType of SEED_DOC_TYPES_V1) {
         seqRows.push({
           id: seedUuid('10000021', seqCounter++),
+          companyId,
+          branchId,
+          docType,
+          fiscalYear: 2026,
+          prefix: docType,
+          nextNumber: 1,
+          padding: 5,
+        });
+      }
+    }
+    let extraSeqCounter = 1000;
+    for (const branchId of [branchRydId, branchJedId]) {
+      for (const docType of SEED_DOC_TYPES_ADDED) {
+        seqRows.push({
+          id: seedUuid('10000021', extraSeqCounter++),
           companyId,
           branchId,
           docType,

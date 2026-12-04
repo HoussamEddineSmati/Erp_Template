@@ -24,8 +24,8 @@ export interface CustomFieldDefinitionItem {
   isRequired: boolean;
   validationRules?: {
     options?: string[];
-    min?: number;
-    max?: number;
+    min?: number | string;
+    max?: number | string;
     pattern?: string;
     [key: string]: unknown;
   };
@@ -56,6 +56,57 @@ export function normalizeCustomFieldType(rawType: string): CustomFieldType {
     default:
       return 'TEXT';
   }
+}
+
+/**
+ * NUMBER / DECIMAL custom fields are kept as decimal strings end-to-end (never
+ * converted with Number()) to avoid IEEE-754 precision loss. The API accepts a
+ * string matching /^-?\d+(\.\d+)?$/ (see custom-fields.service.ts).
+ */
+const DECIMAL_FINAL_PATTERN = /^-?\d+(\.\d+)?$/;
+const DECIMAL_DRAFT_PATTERN = /^-?\d*(\.\d*)?$/;
+
+const ARABIC_INDIC_ZERO = 0x0660;
+const EXT_ARABIC_INDIC_ZERO = 0x06f0;
+
+/** Map Arabic-Indic digits / decimal separator / minus to their ASCII forms. */
+function toAsciiDecimalChars(raw: string): string {
+  return raw
+    .replace(/[٠-٩]/g, (c) => String(c.charCodeAt(0) - ARABIC_INDIC_ZERO))
+    .replace(/[۰-۹]/g, (c) => String(c.charCodeAt(0) - EXT_ARABIC_INDIC_ZERO))
+    .replace(/٫/g, '.')
+    .replace(/٬/g, '')
+    .replace(/[−–]/g, '-');
+}
+
+/** True when `value` is a complete decimal string the API will accept. */
+export function isValidCustomDecimalString(value: string): boolean {
+  return DECIMAL_FINAL_PATTERN.test(value.trim());
+}
+
+/**
+ * Sanitize keystrokes for a NUMBER/DECIMAL field. Returns the (ASCII) draft
+ * string when it is a valid in-progress decimal ("", "-", "12.", "-0.5"), or
+ * `null` when the input must be rejected (letters, exponents, 2nd dot, ...).
+ */
+export function sanitizeCustomDecimalInput(raw: string): string | null {
+  const normalized = toAsciiDecimalChars(raw).trim();
+  return DECIMAL_DRAFT_PATTERN.test(normalized) ? normalized : null;
+}
+
+/** Finalize a draft on blur: "" / "-" / "." become "", "12." becomes "12". */
+export function finalizeCustomDecimalInput(draft: string): string {
+  const value = draft.trim();
+  if (isValidCustomDecimalString(value)) {
+    return value;
+  }
+  if (/^-?\d+\.$/.test(value)) {
+    return value.slice(0, -1);
+  }
+  if (/^-?\.\d+$/.test(value)) {
+    return value.replace('.', '0.');
+  }
+  return '';
 }
 
 export function resolveCustomFieldOptions(def: CustomFieldDefinitionItem): string[] {
@@ -186,16 +237,11 @@ export function CustomFieldsSection({
             );
           }
 
-          const inputType =
-            fieldType === 'DATE'
-              ? 'date'
-              : fieldType === 'NUMBER'
-                ? 'number'
-                : 'text';
-          const inputMode =
-            fieldType === 'DECIMAL' || fieldType === 'NUMBER'
-              ? 'decimal'
-              : undefined;
+          const isNumeric = fieldType === 'DECIMAL' || fieldType === 'NUMBER';
+          // Numeric fields use a text input (not type="number") so the value
+          // stays an exact decimal string instead of a lossy JS number.
+          const inputType = fieldType === 'DATE' ? 'date' : 'text';
+          const inputMode = isNumeric ? 'decimal' : undefined;
 
           return (
             <div key={def.id}>
@@ -226,14 +272,27 @@ export function CustomFieldsSection({
                 }
                 onChange={(e) => {
                   const str = e.target.value;
-                  if (fieldType === 'NUMBER') {
-                    updateField(def.fieldKey, str === '' ? '' : Number(str));
+                  if (isNumeric) {
+                    const draft = sanitizeCustomDecimalInput(str);
+                    if (draft !== null) {
+                      updateField(def.fieldKey, draft);
+                    }
                   } else {
                     updateField(def.fieldKey, str);
                   }
                 }}
+                onBlur={
+                  isNumeric
+                    ? (e) => {
+                        const finalized = finalizeCustomDecimalInput(e.target.value);
+                        if (finalized !== String(rawValue ?? '')) {
+                          updateField(def.fieldKey, finalized);
+                        }
+                      }
+                    : undefined
+                }
                 className={`mt-1.5 w-full rounded-lg border border-erp-border bg-erp-surface px-3 py-2 text-sm text-erp-ink disabled:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-erp-primary ${
-                  fieldType === 'DECIMAL' || fieldType === 'NUMBER'
+                  isNumeric
                     ? 'font-mono tabular-nums'
                     : ''
                 }`}

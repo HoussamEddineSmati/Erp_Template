@@ -20,7 +20,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('GET /auth/me returns authenticated user profile, roles, permissions, and scope', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
       const res = await client.get<Record<string, unknown>>('/auth/me');
       assertStatus(res, 200, 'GET /auth/me');
       const me = unwrapData<Record<string, unknown>>(res);
@@ -45,7 +45,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('PermissionsGuard allows authorized admin access to IAM roles/permissions endpoints', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
       const rolesRes = await client.get('/iam/roles');
       assertStatus(rolesRes, 200, 'GET /iam/roles');
       const data = unwrapData<unknown[]>(rolesRes);
@@ -55,7 +55,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('ScopeGuard enforces tenant/branch context cleanly on scoped resource queries', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
       const branchesRes = await client.get('/org/branches');
       assertStatus(branchesRes, 200, 'GET /org/branches under ScopeGuard');
       const branches = unwrapData<unknown[]>(branchesRes);

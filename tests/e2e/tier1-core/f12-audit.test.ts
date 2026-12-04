@@ -8,7 +8,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('records an immutable audit_logs entry when an org/platform entity is created', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const branchCode = runTag('AUD').slice(0, 16);
       const createRes = await client.post('/org/branches', {
@@ -28,7 +28,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('filters audit logs cleanly by entityType', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.get('/audit?entityType=branch');
       assertStatus(res, 200, 'GET /audit?entityType=branch');
@@ -38,7 +38,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('includes actorId, companyId, action, afterData, and createdAt on audit entries', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const res = await client.get('/audit?limit=5');
       assertStatus(res, 200, 'GET /audit?limit=5');
@@ -55,7 +55,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('filters audit logs by date range parameters', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const today = new Date().toISOString().slice(0, 10);
       const res = await client.get(`/audit?from=${today}T00:00:00Z&to=${today}T23:59:59Z`);
@@ -65,7 +65,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('records workflow transition actions inside audit trail', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const docId = crypto.randomUUID();
       const wfRes = await client.post('/workflows/transition', {

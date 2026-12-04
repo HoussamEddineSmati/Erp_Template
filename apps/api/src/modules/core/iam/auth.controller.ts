@@ -23,6 +23,10 @@ import {
   type RequestContextData,
 } from '../../../common/context/request-context';
 import { Public } from '../../../common/decorators/public.decorator';
+import {
+  LoginThrottle,
+  RefreshThrottle,
+} from '../../../common/throttle/throttle.config';
 import { ZodValidationPipe } from '../../../common/pipes/zod-validation.pipe';
 import { IamService } from './iam.service';
 
@@ -39,6 +43,7 @@ export class AuthController {
   constructor(private readonly iamService: IamService) {}
 
   @Public()
+  @LoginThrottle()
   @Post('login')
   @HttpCode(HttpStatus.OK)
   async login(
@@ -53,6 +58,7 @@ export class AuthController {
   }
 
   @Public()
+  @RefreshThrottle()
   @Post('refresh')
   @HttpCode(HttpStatus.OK)
   async refresh(

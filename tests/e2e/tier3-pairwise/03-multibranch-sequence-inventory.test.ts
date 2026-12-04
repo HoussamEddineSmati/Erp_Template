@@ -110,7 +110,7 @@ describe('Tier 3 Pairwise (03): Multi-Branch × Sequences × Inventory × Accoun
     it('isolates RYD and JED branch sequences and executes inter-warehouse Stock Transfer preserving MWA cost', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );
@@ -186,7 +186,7 @@ describe('Tier 3 Pairwise (03): Multi-Branch × Sequences × Inventory × Accoun
     it('rolls back sequence increment atomically when negative-stock Delivery fails in JED branch (zero sequence gaps)', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

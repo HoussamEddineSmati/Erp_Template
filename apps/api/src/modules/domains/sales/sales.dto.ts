@@ -2,7 +2,6 @@ import { z } from 'zod';
 import {
   createSalesDocumentSchema,
   currencyCodeSchema,
-  customDataSchema,
   isoDateSchema,
   localeSchema,
   paginationQuerySchema,
@@ -11,12 +10,22 @@ import {
   salesDocumentLineSchema,
   uuidSchema,
 } from '@erp/shared';
+import {
+  MAX_CUSTOM_DATA_KEYS,
+  MAX_DOCUMENT_LINES,
+} from '../commercial-integrity/commercial-integrity';
 
 export {
   createSalesDocumentSchema,
   salesDocTypeSchema,
   salesDocumentLineSchema,
 };
+
+const boundedCustomDataSchema = z
+  .record(z.unknown())
+  .refine((data) => Object.keys(data).length <= MAX_CUSTOM_DATA_KEYS, {
+    message: `customData may contain at most ${MAX_CUSTOM_DATA_KEYS} keys`,
+  });
 
 export const createSalesDocumentBodySchema = z
   .object({
@@ -30,8 +39,8 @@ export const createSalesDocumentBodySchema = z
     currencyCode: currencyCodeSchema.optional(),
     exchangeRate: positiveDecimalSchema.optional(),
     notes: z.string().trim().max(1000).optional(),
-    customData: customDataSchema,
-    lines: z.array(salesDocumentLineSchema).min(1),
+    customData: boundedCustomDataSchema.default({}),
+    lines: z.array(salesDocumentLineSchema).min(1).max(MAX_DOCUMENT_LINES),
   })
   .refine((data) => !data.dueDate || data.dueDate >= data.docDate, {
     message: 'dueDate must be on or after docDate',
@@ -48,8 +57,8 @@ export const updateSalesDocumentSchema = z
     currencyCode: currencyCodeSchema.optional(),
     exchangeRate: positiveDecimalSchema.optional(),
     notes: z.string().trim().max(1000).nullable().optional(),
-    customData: z.record(z.unknown()).optional(),
-    lines: z.array(salesDocumentLineSchema).min(1).optional(),
+    customData: boundedCustomDataSchema.optional(),
+    lines: z.array(salesDocumentLineSchema).min(1).max(MAX_DOCUMENT_LINES).optional(),
   })
   .refine((data) => Object.keys(data).length > 0, {
     message: 'At least one field must be provided for update',

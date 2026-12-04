@@ -48,6 +48,7 @@ interface CapturedQuery {
   table: unknown;
   calls: string[];
   where: unknown;
+  fields?: unknown;
 }
 
 /** Chainable, awaitable drizzle select mock keyed by the `from` table. */
@@ -80,9 +81,9 @@ function makeDb(
     return chain;
   };
   return {
-    select: vi.fn(() => ({
+    select: vi.fn((fields?: unknown) => ({
       from: vi.fn((table: unknown) => {
-        const q: CapturedQuery = { table, calls: [], where: undefined };
+        const q: CapturedQuery = { table, calls: [], where: undefined, fields };
         captured.push(q);
         return build(q);
       }),
@@ -234,6 +235,39 @@ const defaultResolver = (q: CapturedQuery): unknown[] => {
 };
 
 describe('DashboardService.getSummary', () => {
+  it('computes open receivables/payables net of paid and credited amounts', async () => {
+    const captured: CapturedQuery[] = [];
+    const svc = new DashboardService(makeDb(defaultResolver, captured));
+    await svc.getSummary(makeCtx(['*:*:*']), { asOf: '2026-12-03' });
+
+    const aggregates = (table: unknown): Record<string, unknown> => {
+      const q = captured.find(
+        (c) =>
+          c.table === table &&
+          typeof c.fields === 'object' &&
+          c.fields !== null &&
+          'draftCount' in c.fields,
+      );
+      expect(q).toBeDefined();
+      return q?.fields as Record<string, unknown>;
+    };
+    const net =
+      '"grand_total" - "paid_amount" - "credited_amount"';
+
+    const sales = aggregates(salesDocuments);
+    expect(render(sales.openInvoiceCount).sql).toContain(`${net} > 0`);
+    expect(render(sales.receivablesOutstanding).sql).toContain(`(${net})`);
+    expect(render(sales.receivablesOutstanding).sql).toContain(
+      'FILTER (WHERE',
+    );
+    expect(render(sales.receivablesOutstanding).sql).toContain(`${net} > 0`);
+
+    const purchasing = aggregates(purchaseDocuments);
+    expect(render(purchasing.openBillCount).sql).toContain(`${net} > 0`);
+    expect(render(purchasing.payablesOutstanding).sql).toContain(`(${net})`);
+    expect(render(purchasing.payablesOutstanding).sql).toContain(`${net} > 0`);
+  });
+
   it('returns every section with 4dp money strings and numeric counts for a full-access caller', async () => {
     const svc = new DashboardService(makeDb(defaultResolver));
     const res = await svc.getSummary(makeCtx(['*:*:*']), { asOf: '2026-12-03' });

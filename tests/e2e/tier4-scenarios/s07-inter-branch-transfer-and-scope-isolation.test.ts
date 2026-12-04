@@ -71,7 +71,7 @@ describe('Tier 4 Scenario S07: Inter-Branch Warehouse Transfer & Branch-Scoped U
     it('transfers 4 PCS WH-RYD -> WH-JED preserving 500.0000 MWA and enforces JED-only ScopeGuard for jeddah@erp.local', async () => {
       const adminClient = new ErpApiClient();
       assertStatus(
-        await adminClient.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await adminClient.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );
@@ -108,7 +108,7 @@ describe('Tier 4 Scenario S07: Inter-Branch Warehouse Transfer & Branch-Scoped U
       // Branch-scoped user jeddah@erp.local
       const jedClient = new ErpApiClient();
       assertStatus(
-        await jedClient.login('jeddah@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
+        await jedClient.loginCached('jeddah@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'jeddah@erp.local login',
       );

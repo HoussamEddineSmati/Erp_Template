@@ -10,7 +10,7 @@ import { loginWithCredentials } from '@/lib/api-client';
 import { getSession } from '@/lib/auth';
 import { sanitizeNextPath } from '@/lib/auth-redirect';
 import { getDictionary, switchLocalePath, type Locale } from '@/lib/i18n';
-import { getErrorMessage } from '@/lib/use-api-query';
+import { loginErrorMessage } from '@/lib/login-error';
 
 /** Post-login destination: sanitized `?next=` (read client-side only) or the dashboard. */
 function resolveDestination(locale: Locale): string {
@@ -64,7 +64,12 @@ export default function LoginPage() {
       await loginWithCredentials(parsed.data, locale);
       router.replace(resolveDestination(locale));
     } catch (err) {
-      setSubmitError(getErrorMessage(err, dict.pages.loginFailed));
+      setSubmitError(
+        loginErrorMessage(err, {
+          rateLimited: dict.pages.loginRateLimited,
+          failed: dict.pages.loginFailed,
+        }),
+      );
       setSubmitting(false);
     }
   };

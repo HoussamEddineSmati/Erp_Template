@@ -15,7 +15,7 @@ The E2E verification suite (`tests/e2e/`) validates the **Reusable 60% ERP Syste
 ## 2. Runner & Commands
 
 ### Primary Runner Command
-Run from repository root (`f:\Freelance\ERP_Systems`):
+Run from the repository root:
 ```powershell
 pnpm exec vitest run --config tests/e2e/vitest.config.ts
 ```
@@ -44,21 +44,25 @@ $env:ERP_REQUIRE_FULL_APP="1"; pnpm exec vitest run --config tests/e2e/vitest.co
 | `ERP_REQUIRE_M1` | `0` (`1` = strict) | Fail loudly if `docs/architecture/`, root configs, `@erp/shared`, or `@erp/database` are missing |
 | `ERP_REQUIRE_FULL_APP` | `0` (`1` = strict) | Fail loudly if M1, API, DB, or Web app is offline/missing (zero skipping allowed) |
 | `NEXT_TELEMETRY_DISABLED` | `1` | R5 compliance: disables Next.js telemetry |
+| `THROTTLE_*` (API) | unset | Leave unset for the gate: the suite must pass under the API's production-default rate limits (setup logins are cached, see section 4) |
+| `__ERP_E2E_SESSION_FILE` | set by `global-setup` | Internal: path of the shared setup-session file read by `ErpApiClient.loginCached()` |
 
 ---
 
 ## 3. Directory Layout & Milestone Ownership
 
 ```text
-tests/e2e/                         # 81 .ts files total (73 *.test.ts + 8 config/helper files)
+tests/e2e/                         # 95 .ts files total (84 *.test.ts + 11 config/helper/fixture files)
 ├── vitest.config.ts               # E2E-M1 (1 .ts): dynamic TS/dist alias resolution, globalSetup, forks pool
-├── helpers/                       # E2E-M1 (5 .ts): shared opaque-box harness
+├── helpers/                       # E2E-M1 (5 .ts) + Tier 5 (2 .ts): shared opaque-box harness
 │   ├── global-setup.ts            # Async HTTP/TCP/PG probes -> __ERP_API_LIVE / __ERP_DB_LIVE / __ERP_WEB_LIVE
 │   ├── env.ts                     # Sync readiness checks, strict gates, loadPgModule(), dynamic @erp/* loaders
 │   ├── api-client.ts              # Fetch-based opaque-box HTTP client (JWT, refresh, X-Company-Id, X-Branch-Id, Accept-Language)
 │   ├── workspace-inspector.ts     # Read-only FS/AST/regex compliance, schema precision, RTL, 60/40 boundary scanner
-│   └── fixtures.ts                # Deterministic bilingual EN/AR Saudi/MENA test fixtures (VAT 15%, FX, TLV QR, CoA)
-├── compliance/                    # E2E-M1 (5 .ts / 5 test files, 23 tests): R1, R2, R5, precision, RTL, 60/40 suites
+│   ├── fixtures.ts                # Deterministic bilingual EN/AR Saudi/MENA test fixtures (VAT 15%, FX, TLV QR, CoA)
+│   ├── session-store.ts           # Tier 5: shared short-lived setup sessions (access tokens only) published by global-setup
+│   └── ledger-invariants.ts       # Tier 5: post-run ledger invariant queries (balanced JEs, contra mirrors, stock = balances, ...)
+├── compliance/                    # E2E-M1 (5 .ts / 5 test files, 24 tests): R1, R2, R5, precision, RTL, 60/40 suites
 │   ├── 01-r5-privacy-no-google.test.ts
 │   ├── 02-rtl-logical-tailwind.test.ts
 │   ├── 03-drizzle-schema-precision.test.ts
@@ -70,16 +74,19 @@ tests/e2e/                         # 81 .ts files total (73 *.test.ts + 8 config
 ├── tier2-domains/                 # E2E-M2 (11 .ts / 10 test files + domain-rtl-scanner.ts, 70 tests): BVA / rejection (F16–F25)
 │   └── domain-rtl-scanner.ts      # Shared domain/UI RTL & print scanner helper
 ├── tier3-pairwise/                # E2E-M3 (10 .ts / 10 test files, 30 tests): Cross-feature pairwise integration suites
-└── tier4-scenarios/               # E2E-M3 (15 .ts / 14 test files + _scenario-helpers.ts, 28 tests): End-to-end SME workloads
-    └── _scenario-helpers.ts       # Shared live scenario, DB, and multi-branch context helpers
+├── tier4-scenarios/               # E2E-M3 (15 .ts / 14 test files + _scenario-helpers.ts, 28 tests): End-to-end SME workloads
+│   └── _scenario-helpers.ts       # Shared live scenario, DB, and multi-branch context helpers
+└── tier5-hardening/               # M7 Tier 5 (12 .ts / 11 test files + _r2-ledger-fixtures.ts, 61 tests): adversarial R1 security / R2 ledger / R3 integrity probes
+    └── _r2-ledger-fixtures.ts     # Shared ledger fixtures for the R2 probes
 ```
 
 | Milestone | Scope | Owned Deliverables | Status |
 |---|---|---|---|
-| **E2E-M1** | Harness, Compliance & Core/Shared E2E (`F1`–`F15`) | `vitest.config.ts` + `5` helpers, `29` test files / `147` tests (`5` compliance [`23`], `12` tier1-core [`62`], `12` tier2-core [`62`]) | DONE |
+| **E2E-M1** | Harness, Compliance & Core/Shared E2E (`F1`–`F15`) | `vitest.config.ts` + `5` helpers, `29` test files / `148` tests (`5` compliance [`24`], `12` tier1-core [`62`], `12` tier2-core [`62`]) | DONE |
 | **E2E-M2** | Domains, Verticals & Web RTL E2E (`F16`–`F25`) | `20` test files + `domain-rtl-scanner.ts` / `140` tests (`10` tier1-domains [`70`], `10` tier2-domains [`70`]) | DONE |
 | **E2E-M3** | Cross-Feature Pairwise & Real-World Workloads | `24` test files + `_scenario-helpers.ts` / `58` tests (`10` tier3-pairwise [`30`], `14` tier4-scenarios [`28`]) | DONE |
-| **E2E-M4** | Full-Suite Integration, `pg` Resolution, M2 Alignment & Count Audit | Full-suite integration, `pg` resolution & M2 contract alignment, exact count audit: `73` test files / `81` `.ts` files / `345` total tests; `TEST_READY.md` published by `e2e_orch` after Gate PASS | DONE |
+| **E2E-M4** | Full-Suite Integration, `pg` Resolution, M2 Alignment & Count Audit | Full-suite integration, `pg` resolution & M2 contract alignment, exact count audit (pre-Tier 5 snapshot): `73` test files / `81` `.ts` files / `345` total tests; `TEST_READY.md` published by `e2e_orch` after Gate PASS | DONE |
+| **M7 Tier 5** | Adversarial hardening probes | `tier5-hardening/` `11` test files / `61` tests + `session-store.ts` + `ledger-invariants.ts`; final live gate: `84` files / `407` tests, `0` skipped | DONE |
 
 ---
 
@@ -94,7 +101,7 @@ tests/e2e/                         # 81 .ts files total (73 *.test.ts + 8 config
    - Synchronous live predicates: `isApiLive()`, `isDbLive()`, `isWebLive()`, `shouldRunLiveApi()`, `shouldRunLiveDb()`, `shouldRunLiveWeb()`.
    - Safe dynamic loaders: `loadSharedModule(subpath?)`, `loadDatabaseModule(subpath?)`, and `loadPgModule()` (resolves `pg` from `packages/database/package.json` via `createRequire` with hoisted `import('pg')` fallback) — never fail Vitest collection when `packages/*` are not yet created or `pg` is scoped to `@erp/database`.
 3. **`tests/e2e/helpers/api-client.ts`**:
-   - `ErpApiClient`: wraps Node 24 native `fetch`, manages `accessToken`/`refreshToken`, injects `Authorization`, `X-Company-Id`, `X-Branch-Id`, `Accept-Language`, parses JSON/text safely without throwing on 4xx/5xx, supports `login()`, `refresh()`, `probePrefix()`, `assertStatus()`, and `assertErrorEnvelope()`.
+   - `ErpApiClient`: wraps Node 24 native `fetch`, manages `accessToken`/`refreshToken`, injects `Authorization`, `X-Company-Id`, `X-Branch-Id`, `Accept-Language`, parses JSON/text safely without throwing on 4xx/5xx, supports `login()` (real endpoint call, kept for auth-behaviour tests), `loginCached()` (reuses the setup session published by `global-setup` via `session-store.ts`, so incidental setup logins do not hit the login throttle/lockout), `refresh()`, `probePrefix()`, `assertStatus()`, and `assertErrorEnvelope()`.
 4. **`tests/e2e/helpers/workspace-inspector.ts`**:
    - Read-only walker ignoring `node_modules`, `.next`, `dist`, `.git`, `coverage`, and `tests/e2e`.
    - Inspectors: `findPrivacyAndGoogleViolations()`, `checkTelemetryDisabled()`, `inspectDrizzleNumericPrecision()`, `inspectRtlLogicalTailwind()`, `inspectArchitectureBoundaries()`.
@@ -110,12 +117,12 @@ Per `e2e_orch/SCOPE.md`, with **`N = 25` features (`F1`–`F25`)**, the required
 
 | Tier | Methodology | Minimum Required | Actual Delivered |
 |---|---|---|---|
-| **Compliance** | Static/AST/Policy Compliance (R1, R2, R5, Schema Precision, RTL CSS, 60/40 Boundary) | `>= 15` assertions across 5 files | `23` (`5` files, E2E-M1) |
+| **Compliance** | Static/AST/Policy Compliance (R1, R2, R5, Schema Precision, RTL CSS, 60/40 Boundary) | `>= 15` assertions across 5 files | `24` (`5` files, E2E-M1) |
 | **Tier 1** | **Category-Partition** (Happy-path per feature, `>= 5` per feature area) | `>= 5 * N = 125` | `132` (`22` files: `62` core in E2E-M1 + `70` domains [`7` each for `F16`–`F25`] in E2E-M2) |
 | **Tier 2** | **Boundary Value Analysis (BVA)** & Rejection (edges, precision, auth/scope/ledger violations, `>= 5` per feature) | `>= 5 * N = 125` | `132` (`22` files: `62` core in E2E-M1 + `70` domains [`7` each for `F16`–`F25`] in E2E-M2) |
 | **Tier 3** | **Pairwise** cross-feature integration combinations | `>= 1 * N = 25` | `30` (`10` files, E2E-M3) |
 | **Tier 4** | **Real-World Workloads** (multi-branch SME, partial O2C/P2P, FX, Trial Balance, vertical hooks) | `>= max(5, ceil(N/2)) = 13` | `28` (`14` files, E2E-M3) |
-| **Total (Tiers 1–4)** | **Combined Opaque-Box Floor** | **`>= 288`** (+ Compliance) | **`322`** (`68` test files) — **Grand Total = `345`** (`73` test files / `81` `.ts` files) |
+| **Total (Tiers 1–4)** | **Combined Opaque-Box Floor** | **`>= 288`** (+ Compliance) | **`322`** (`68` test files) — **Grand Total = `407`** with Compliance (`24`) and Tier 5 (`61`) (`84` test files / `95` `.ts` files) |
 
 ### Complete Feature-to-Test Mapping (`F1`–`F25`)
 

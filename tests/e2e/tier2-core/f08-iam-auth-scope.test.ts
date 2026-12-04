@@ -40,7 +40,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects requests missing required RBAC permission with HTTP 403', async () => {
       const admin = new ErpApiClient();
-      await admin.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await admin.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const viewerEmail = `${runTag('viewer').toLowerCase()}@alnoor.erp.local`;
       const createRes = await admin.post('/iam/users', {
@@ -75,7 +75,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects cross-company X-Company-Id scope escalation with HTTP 403', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const foreignCompanyId = crypto.randomUUID();
       client.setScope({ companyId: foreignCompanyId });

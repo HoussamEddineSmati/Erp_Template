@@ -234,7 +234,7 @@ export class DashboardService {
   ): Promise<DashboardSalesSummary> {
     const t = salesDocuments;
     const isInvoice = canInvoice ? sql`${t.docType} = 'INVOICE'` : sql`false`;
-    const open = sql`${isInvoice} AND ${t.status} = 'POSTED' AND ${t.docDate} <= ${asOf} AND ${t.grandTotal} - ${t.paidAmount} > 0`;
+    const open = sql`${isInvoice} AND ${t.status} = 'POSTED' AND ${t.docDate} <= ${asOf} AND ${t.grandTotal} - ${t.paidAmount} - ${t.creditedAmount} > 0`;
     const mtd = sql`${isInvoice} AND ${t.status} = 'POSTED' AND ${t.docDate} >= ${this.monthStart(asOf)} AND ${t.docDate} <= ${asOf}`;
 
     const [row] = await this.db
@@ -242,7 +242,7 @@ export class DashboardService {
         draftCount: sql<number>`(count(*) FILTER (WHERE ${t.status} = 'DRAFT'))::int`,
         pendingApprovalCount: sql<number>`(count(*) FILTER (WHERE ${t.status} = 'PENDING_APPROVAL'))::int`,
         openInvoiceCount: sql<number>`(count(*) FILTER (WHERE ${open}))::int`,
-        receivablesOutstanding: sql<string>`COALESCE(SUM(ROUND((${t.grandTotal} - ${t.paidAmount}) * ${t.exchangeRate}, 4)) FILTER (WHERE ${open}), 0)::text`,
+        receivablesOutstanding: sql<string>`COALESCE(SUM(ROUND((${t.grandTotal} - ${t.paidAmount} - ${t.creditedAmount}) * ${t.exchangeRate}, 4)) FILTER (WHERE ${open}), 0)::text`,
         postedMonthToDate: sql<string>`COALESCE(SUM(ROUND(${t.grandTotal} * ${t.exchangeRate}, 4)) FILTER (WHERE ${mtd}), 0)::text`,
       })
       .from(t)
@@ -272,7 +272,7 @@ export class DashboardService {
   ): Promise<DashboardPurchasingSummary> {
     const t = purchaseDocuments;
     const isBill = canBill ? sql`${t.docType} = 'BILL'` : sql`false`;
-    const open = sql`${isBill} AND ${t.status} = 'POSTED' AND ${t.docDate} <= ${asOf} AND ${t.grandTotal} - ${t.paidAmount} > 0`;
+    const open = sql`${isBill} AND ${t.status} = 'POSTED' AND ${t.docDate} <= ${asOf} AND ${t.grandTotal} - ${t.paidAmount} - ${t.creditedAmount} > 0`;
     const mtd = sql`${isBill} AND ${t.status} = 'POSTED' AND ${t.docDate} >= ${this.monthStart(asOf)} AND ${t.docDate} <= ${asOf}`;
 
     const [row] = await this.db
@@ -280,7 +280,7 @@ export class DashboardService {
         draftCount: sql<number>`(count(*) FILTER (WHERE ${t.status} = 'DRAFT'))::int`,
         pendingApprovalCount: sql<number>`(count(*) FILTER (WHERE ${t.status} = 'PENDING_APPROVAL'))::int`,
         openBillCount: sql<number>`(count(*) FILTER (WHERE ${open}))::int`,
-        payablesOutstanding: sql<string>`COALESCE(SUM(ROUND((${t.grandTotal} - ${t.paidAmount}) * ${t.exchangeRate}, 4)) FILTER (WHERE ${open}), 0)::text`,
+        payablesOutstanding: sql<string>`COALESCE(SUM(ROUND((${t.grandTotal} - ${t.paidAmount} - ${t.creditedAmount}) * ${t.exchangeRate}, 4)) FILTER (WHERE ${open}), 0)::text`,
         postedMonthToDate: sql<string>`COALESCE(SUM(ROUND(${t.grandTotal} * ${t.exchangeRate}, 4)) FILTER (WHERE ${mtd}), 0)::text`,
       })
       .from(t)

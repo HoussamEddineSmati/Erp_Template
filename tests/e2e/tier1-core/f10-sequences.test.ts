@@ -8,7 +8,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('configures a document sequence rule for (companyId, branchId, docType, fiscalYear)', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const docType = runTag('DOC').replace(/[^A-Z0-9_]/gi, '_').slice(0, 20);
       const res = await client.post('/sequences', {
@@ -24,7 +24,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('allocates first sequence number matching {PREFIX}-{BRANCH}-{YYYY}-00001', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const docType = runTag('SEQ1').replace(/[^A-Z0-9_]/gi, '_').slice(0, 20);
       await client.post('/sequences', {
@@ -48,7 +48,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('increments subsequent sequence numbers strictly gaplessly (00001, 00002, 00003)', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const docType = runTag('SEQG').replace(/[^A-Z0-9_]/gi, '_').slice(0, 20);
       await client.post('/sequences', {
@@ -72,7 +72,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('isolates counters independently across branches for the same docType', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const branchRes = await client.post('/org/branches', {
         companyId: client.getContext().companyId,
@@ -115,7 +115,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('isolates counters across distinct fiscal years for the same branch and docType', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const docType = runTag('FYISO').replace(/[^A-Z0-9_]/gi, '_').slice(0, 20);
       await client.post('/sequences', {

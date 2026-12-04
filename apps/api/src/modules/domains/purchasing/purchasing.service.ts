@@ -17,6 +17,7 @@ import {
   eq,
   gte,
   inArray,
+  journalEntries,
   lte,
   or,
   purchaseDocumentLines,
@@ -61,8 +62,26 @@ import {
   type PostJournalLineInput,
   PostingEngineService,
 } from '../accounting/posting-engine.service';
-import { StockLedgerService } from '../inventory/stock-ledger.service';
+import {
+  StockLedgerService,
+  type StockValueJournalLine,
+  revaluationOf,
+} from '../inventory/stock-ledger.service';
 import { WarehousesService } from '../inventory/warehouses.service';
+import {
+  assertFxPlugWithinBound,
+  assertMoneyWithinRange,
+  assertNoPostedChildren,
+  assertQtyWithinCapacity,
+  assertQtyWithinRange,
+  assertReversalDateNotBeforeOriginal,
+  enforceBaseCurrencyRate,
+  listPostedChildren,
+  loadLineQtyByItem,
+  qtyMapFromLines,
+  sumPostedChildQtyByItem,
+  toBaseAmount,
+} from '../commercial-integrity/commercial-integrity';
 import { MasterDataService } from '../master-data/master-data.service';
 import type {
   CreatePurchaseDocumentBodyDto,
@@ -175,6 +194,7 @@ interface LockedPurchaseDocumentRow {
   tax_total: string;
   grand_total: string;
   paid_amount: string;
+  credited_amount: string;
   journal_entry_id: string | null;
   reversed_by_document_id: string | null;
   notes: string | null;
@@ -247,6 +267,7 @@ function mapLockedPurchaseDoc(
     taxTotal: row.tax_total,
     grandTotal: row.grand_total,
     paidAmount: row.paid_amount,
+    creditedAmount: row.credited_amount ?? '0.0000',
     journalEntryId: row.journal_entry_id,
     reversedByDocumentId: row.reversed_by_document_id,
     notes: row.notes,
@@ -307,7 +328,7 @@ export class PurchasingService {
                  supplier_invoice_no, source_document_id, partner_id, warehouse_id,
                  doc_date, due_date, status, current_workflow_step,
                  currency_code, exchange_rate, subtotal, discount_amount,
-                 tax_total, grand_total, paid_amount,
+                 tax_total, grand_total, paid_amount, credited_amount,
                  journal_entry_id, reversed_by_document_id, notes,
                  custom_data, created_by_user_id, posted_by_user_id, posted_at,
                  created_at, updated_at
@@ -528,12 +549,52 @@ export class PurchasingService {
     return sourceDoc;
   }
 
+  private assertDebitNoteCurrencyMatchesBill(
+    docType: PurchaseDocType,
+    sourceDoc: PurchaseDocumentSelect | null,
+    currencyCode: string,
+  ): void {
+    if (
+      docType === 'DEBIT_NOTE' &&
+      sourceDoc &&
+      sourceDoc.currencyCode.toUpperCase() !== currencyCode.toUpperCase()
+    ) {
+      throw new UnprocessableEntityException(
+        `DEBIT_NOTE currency ${currencyCode} must match the source BILL currency ${sourceDoc.currencyCode}`,
+      );
+    }
+  }
+
+  /**
+   * A debit note reverses the bill at the bill's own rate (R2 m5): any other rate would leave a
+   * permanent FX difference between AP and the debit that clears it. Omitted rates are inherited
+   * from the bill; an explicit different rate is a 422.
+   */
+  private assertDebitNoteRateMatchesBill(
+    docType: PurchaseDocType,
+    sourceDoc: PurchaseDocumentSelect | null,
+    exchangeRate: string,
+  ): void {
+    if (
+      docType === 'DEBIT_NOTE' &&
+      sourceDoc &&
+      !toDecimal(roundRate(sourceDoc.exchangeRate)).equals(
+        toDecimal(roundRate(exchangeRate)),
+      )
+    ) {
+      throw new UnprocessableEntityException(
+        `DEBIT_NOTE exchangeRate ${exchangeRate} must equal the source BILL ${sourceDoc.docNumber} exchangeRate ${sourceDoc.exchangeRate}`,
+      );
+    }
+  }
+
   private async resolveCurrencyAndRate(
     txOrDb: DbExecutor,
     companyId: string,
     docDate: string,
     requestedCurrencyCode?: string,
     requestedExchangeRate?: string,
+    inheritedExchangeRate?: string,
   ): Promise<{
     company: typeof companies.$inferSelect;
     currencyCode: string;
@@ -554,14 +615,26 @@ export class PurchasingService {
     ).toUpperCase();
 
     let exchangeRate: string;
-    if (requestedExchangeRate !== undefined) {
-      const dRate = toDecimal(requestedExchangeRate);
+    // Base-currency documents are always rate 1; any other supplied rate is rejected.
+    // Foreign-currency documents keep a client-supplied rate (or the dated rate table).
+    const baseRate = enforceBaseCurrencyRate(
+      currencyCode,
+      company.baseCurrencyCode,
+      requestedExchangeRate,
+    );
+    if (baseRate) {
+      exchangeRate = baseRate;
+    } else if (
+      requestedExchangeRate !== undefined ||
+      inheritedExchangeRate !== undefined
+    ) {
+      const dRate = toDecimal(
+        (requestedExchangeRate ?? inheritedExchangeRate) as string,
+      );
       if (dRate.lte(0)) {
         throw new BadRequestException('exchangeRate must be greater than zero');
       }
       exchangeRate = roundRate(dRate);
-    } else if (currencyCode === company.baseCurrencyCode.toUpperCase()) {
-      exchangeRate = '1.000000';
     } else {
       exchangeRate = await this.accountingConfigService.resolveExchangeRate(
         txOrDb,
@@ -605,6 +678,14 @@ export class PurchasingService {
         qty: line.qty,
       });
 
+      assertQtyWithinRange(line.qty, `Line ${i + 1} qty`);
+      assertQtyWithinRange(converted.baseQty, `Line ${i + 1} base quantity`);
+      assertMoneyWithinRange(line.unitPrice, `Line ${i + 1} unitPrice`);
+      assertMoneyWithinRange(
+        line.discountAmount ?? '0',
+        `Line ${i + 1} discountAmount`,
+      );
+
       let resolvedTaxRate = '0.000000';
       let resolvedTaxId: string | null = null;
       if (line.taxId) {
@@ -637,6 +718,10 @@ export class PurchasingService {
         throw err;
       }
 
+      assertMoneyWithinRange(amounts.lineSubtotal, `Line ${i + 1} subtotal`);
+      assertMoneyWithinRange(amounts.taxAmount, `Line ${i + 1} taxAmount`);
+      assertMoneyWithinRange(amounts.lineTotal, `Line ${i + 1} lineTotal`);
+
       computedLines.push({
         lineNo: i + 1,
         itemId: line.itemId,
@@ -664,6 +749,11 @@ export class PurchasingService {
         lineTotal: l.lineTotal,
       })),
     );
+
+    assertMoneyWithinRange(totals.subtotal, 'Document subtotal');
+    assertMoneyWithinRange(totals.discountTotal, 'Document discountAmount');
+    assertMoneyWithinRange(totals.taxTotal, 'Document taxTotal');
+    assertMoneyWithinRange(totals.grandTotal, 'Document grandTotal');
 
     return { computedLines, totals };
   }
@@ -757,6 +847,7 @@ export class PurchasingService {
 
     const needDebit = toDecimal(fxDiff).lt(0);
     const absDiff = roundMoney(toDecimal(fxDiff).abs());
+    assertFxPlugWithinBound(absDiff, jeLines.length, docNumber);
     const fxRoundingAccountId = await this.resolveCompanyAccountId(
       tx,
       companyId,
@@ -941,7 +1032,7 @@ export class PurchasingService {
         dto.warehouseId,
         'create',
       );
-      await this.validateSourceDocumentLineage(
+      const createSourceDoc = await this.validateSourceDocumentLineage(
         tx,
         ctx,
         dto.docType,
@@ -964,12 +1055,30 @@ export class PurchasingService {
         dto.docDate,
         dto.currencyCode,
         dto.exchangeRate,
+        dto.docType === 'DEBIT_NOTE' && createSourceDoc
+          ? createSourceDoc.exchangeRate
+          : undefined,
+      );
+
+      this.assertDebitNoteCurrencyMatchesBill(
+        dto.docType,
+        createSourceDoc,
+        currencyCode,
+      );
+      this.assertDebitNoteRateMatchesBill(
+        dto.docType,
+        createSourceDoc,
+        exchangeRate,
       );
 
       const { computedLines, totals } = await this.buildComputedLines(
         tx,
         ctx.companyId,
         dto.lines,
+      );
+      assertMoneyWithinRange(
+        toBaseAmount(totals.grandTotal, exchangeRate),
+        'Document grandTotal in base currency',
       );
 
       const seqDocType = SEQ_DOC_TYPE_MAP[dto.docType];
@@ -1012,6 +1121,7 @@ export class PurchasingService {
           taxTotal: totals.taxTotal,
           grandTotal: totals.grandTotal,
           paidAmount: '0.0000',
+          creditedAmount: '0.0000',
           journalEntryId: null,
           reversedByDocumentId: null,
           notes: dto.notes ?? null,
@@ -1116,11 +1226,12 @@ export class PurchasingService {
         dto.sourceDocumentId !== undefined
           ? dto.sourceDocumentId
           : existing.sourceDocumentId;
+      let updateSourceDoc: PurchaseDocumentSelect | null = null;
       if (
         dto.sourceDocumentId !== undefined ||
         dto.partnerId !== undefined
       ) {
-        await this.validateSourceDocumentLineage(
+        updateSourceDoc = await this.validateSourceDocumentLineage(
           tx,
           ctx,
           existing.docType,
@@ -1140,15 +1251,54 @@ export class PurchasingService {
             )
           : existing.customData;
 
+      // A debit note's currency/rate are tied to its bill even when only those fields change
+      // (R2 m5): load the bill when the lineage block above did not.
+      let rateSourceDoc = updateSourceDoc;
+      if (
+        !rateSourceDoc &&
+        existing.docType === 'DEBIT_NOTE' &&
+        nextSourceDocId
+      ) {
+        [rateSourceDoc = null] = await tx
+          .select()
+          .from(purchaseDocuments)
+          .where(
+            and(
+              eq(purchaseDocuments.id, nextSourceDocId),
+              eq(purchaseDocuments.companyId, ctx.companyId),
+            ),
+          )
+          .limit(1);
+      }
+      const nextCurrencyForRate = (
+        dto.currencyCode ?? existing.currencyCode
+      ).toUpperCase();
       const { currencyCode, exchangeRate } = await this.resolveCurrencyAndRate(
         tx,
         ctx.companyId,
         nextDocDate,
         dto.currencyCode ?? existing.currencyCode,
-        dto.exchangeRate ??
-          (dto.currencyCode && dto.currencyCode !== existing.currencyCode
+        dto.exchangeRate,
+        existing.docType === 'DEBIT_NOTE' &&
+          rateSourceDoc &&
+          rateSourceDoc.currencyCode.toUpperCase() === nextCurrencyForRate
+          ? rateSourceDoc.exchangeRate
+          : dto.currencyCode &&
+              dto.currencyCode.toUpperCase() !==
+                existing.currencyCode.toUpperCase()
             ? undefined
-            : existing.exchangeRate),
+            : existing.exchangeRate,
+      );
+
+      this.assertDebitNoteCurrencyMatchesBill(
+        existing.docType,
+        rateSourceDoc,
+        currencyCode,
+      );
+      this.assertDebitNoteRateMatchesBill(
+        existing.docType,
+        rateSourceDoc,
+        exchangeRate,
       );
 
       let subtotal = existing.subtotal;
@@ -1199,6 +1349,11 @@ export class PurchasingService {
           .where(eq(purchaseDocumentLines.documentId, existing.id))
           .orderBy(asc(purchaseDocumentLines.lineNo));
       }
+
+      assertMoneyWithinRange(
+        toBaseAmount(grandTotal, exchangeRate),
+        'Document grandTotal in base currency',
+      );
 
       const [updated] = await tx
         .update(purchaseDocuments)
@@ -1274,7 +1429,7 @@ export class PurchasingService {
       actorUserId: ctx.userId,
       actorRoleIds: ctx.roleIds,
       allowAdminOverride: ctx.roles.includes('ADMIN'),
-      amount: doc.grandTotal,
+      amount: toBaseAmount(doc.grandTotal, doc.exchangeRate),
       comment: dto.comment,
     });
 
@@ -1410,6 +1565,246 @@ export class PurchasingService {
     return this.transitionWorkflowAction(ctx, id, 'REJECT', dto);
   }
 
+  private async resolveOriginalPostingDate(
+    tx: ErpTransaction,
+    ctx: RequestContextData,
+    doc: PurchaseDocumentSelect,
+  ): Promise<string | null> {
+    if (doc.journalEntryId) {
+      const [je] = await tx
+        .select({ postingDate: journalEntries.postingDate })
+        .from(journalEntries)
+        .where(
+          and(
+            eq(journalEntries.id, doc.journalEntryId),
+            eq(journalEntries.companyId, ctx.companyId),
+          ),
+        )
+        .limit(1);
+      if (je) {
+        return je.postingDate;
+      }
+    }
+    const [entry] = await tx
+      .select({ postingDate: stockLedgerEntries.postingDate })
+      .from(stockLedgerEntries)
+      .where(
+        and(
+          eq(stockLedgerEntries.companyId, ctx.companyId),
+          eq(stockLedgerEntries.voucherType, SEQ_DOC_TYPE_MAP[doc.docType]),
+          eq(stockLedgerEntries.voucherId, doc.id),
+          eq(stockLedgerEntries.isReversal, false),
+        ),
+      )
+      .limit(1);
+    return entry?.postingDate ?? null;
+  }
+
+  /**
+   * Source-document lineage integrity, evaluated at POST time while the source
+   * document row is locked FOR UPDATE (so concurrent siblings serialise).
+   * Quantities are compared in item base UoM.
+   */
+  private async enforceLineageOnPost(
+    tx: ErpTransaction,
+    ctx: RequestContextData,
+    doc: PurchaseDocumentSelect,
+    sourceDoc: PurchaseDocumentSelect | null,
+    lines: PurchaseDocumentLineSelect[],
+  ): Promise<void> {
+    const companyId = ctx.companyId;
+    const requested = qtyMapFromLines(lines);
+
+    if (doc.docType === 'DEBIT_NOTE') {
+      await this.applyDebitNoteToBill(tx, doc, sourceDoc, requested);
+      return;
+    }
+
+    if (!sourceDoc) {
+      return;
+    }
+
+    if (doc.docType === 'RECEIPT' && sourceDoc.docType === 'ORDER') {
+      // A stock-receiving BILL (warehouse, no GRN) already issued from this ORDER
+      // booked the goods into stock.
+      assertNoPostedChildren(
+        await listPostedChildren(tx, 'purchase', {
+          companyId,
+          sourceId: sourceDoc.id,
+          excludeId: doc.id,
+          docType: 'BILL',
+          warehouseOnly: true,
+        }),
+        'Cannot post RECEIPT: the source ORDER already has a stock-receiving BILL posted (stock would be received twice)',
+      );
+      assertQtyWithinCapacity({
+        requested,
+        capacity: await loadLineQtyByItem(tx, 'purchase', sourceDoc.id),
+        used: await sumPostedChildQtyByItem(tx, 'purchase', {
+          companyId,
+          sourceId: sourceDoc.id,
+          excludeId: doc.id,
+          docType: 'RECEIPT',
+        }),
+        capacityLabel: 'ordered',
+        usedLabel: 'received',
+      });
+      return;
+    }
+
+    if (doc.docType === 'BILL' && sourceDoc.docType === 'ORDER') {
+      if (doc.warehouseId) {
+        // A warehouse BILL without a GRN receives stock itself (see
+        // shouldAdjustStock); it must not coexist with receipts of the same order.
+        assertNoPostedChildren(
+          await listPostedChildren(tx, 'purchase', {
+            companyId,
+            sourceId: sourceDoc.id,
+            excludeId: doc.id,
+            docType: 'RECEIPT',
+          }),
+          'Cannot post a stock-receiving BILL on an ORDER that already has POSTED receipts (stock would be received twice); bill the receipt instead or remove the warehouse',
+        );
+      }
+      assertQtyWithinCapacity({
+        requested,
+        capacity: await loadLineQtyByItem(tx, 'purchase', sourceDoc.id),
+        used: await sumPostedChildQtyByItem(tx, 'purchase', {
+          companyId,
+          sourceId: sourceDoc.id,
+          excludeId: doc.id,
+          docType: 'BILL',
+          viaDocType: 'RECEIPT',
+        }),
+        capacityLabel: 'ordered',
+        usedLabel: 'billed',
+      });
+      return;
+    }
+
+    if (doc.docType === 'BILL' && sourceDoc.docType === 'RECEIPT') {
+      // Cumulative billed qty per item must stay within the received qty; this
+      // also keeps GRNI (goods received not invoiced) from being over-cleared.
+      assertQtyWithinCapacity({
+        requested,
+        capacity: await loadLineQtyByItem(tx, 'purchase', sourceDoc.id),
+        used: await sumPostedChildQtyByItem(tx, 'purchase', {
+          companyId,
+          sourceId: sourceDoc.id,
+          excludeId: doc.id,
+          docType: 'BILL',
+        }),
+        capacityLabel: 'received',
+        usedLabel: 'billed',
+      });
+
+      if (sourceDoc.sourceDocumentId) {
+        // Order-level cap across all receipts; lock the ORDER so bills raised
+        // from different receipts of it serialise.
+        const order = await this.lockDocumentForUpdate(
+          tx,
+          companyId,
+          sourceDoc.sourceDocumentId,
+        );
+        if (order.docType === 'ORDER') {
+          assertQtyWithinCapacity({
+            requested,
+            capacity: await loadLineQtyByItem(tx, 'purchase', order.id),
+            used: await sumPostedChildQtyByItem(tx, 'purchase', {
+              companyId,
+              sourceId: order.id,
+              excludeId: doc.id,
+              docType: 'BILL',
+              viaDocType: 'RECEIPT',
+            }),
+            capacityLabel: 'ordered',
+            usedLabel: 'billed',
+          });
+        }
+      }
+    }
+  }
+
+  /**
+   * DEBIT_NOTE -> BILL: validates the debit against the source bill and
+   * increments purchase_documents.credited_amount (open balance =
+   * grandTotal - paidAmount - creditedAmount) under the bill row lock.
+   *
+   * A debit is REFUSED (409) when it would drive the open balance below zero, i.e. when
+   * grandTotal - paidAmount - (alreadyDebited + thisDebit) < 0. There is no supplier-credit /
+   * overpayment ledger: a (partly) paid bill can only be debited up to its still-open amount;
+   * to debit more, unallocate (reverse) the payment allocation(s) first.
+   */
+  private async applyDebitNoteToBill(
+    tx: ErpTransaction,
+    doc: PurchaseDocumentSelect,
+    sourceDoc: PurchaseDocumentSelect | null,
+    requested: ReturnType<typeof qtyMapFromLines>,
+  ): Promise<void> {
+    if (!sourceDoc || sourceDoc.docType !== 'BILL') {
+      throw new UnprocessableEntityException(
+        'DEBIT_NOTE must reference a POSTED BILL via sourceDocumentId',
+      );
+    }
+    if (sourceDoc.partnerId !== doc.partnerId) {
+      throw new UnprocessableEntityException(
+        'DEBIT_NOTE partner must match the source BILL partner',
+      );
+    }
+    if (sourceDoc.currencyCode.toUpperCase() !== doc.currencyCode.toUpperCase()) {
+      throw new UnprocessableEntityException(
+        `DEBIT_NOTE currency ${doc.currencyCode} must match the source BILL currency ${sourceDoc.currencyCode}`,
+      );
+    }
+
+    const nextCredited = addMoney(sourceDoc.creditedAmount, doc.grandTotal);
+    if (toDecimal(nextCredited).gt(sourceDoc.grandTotal)) {
+      const creditable = subMoney(sourceDoc.grandTotal, sourceDoc.creditedAmount);
+      throw new UnprocessableEntityException(
+        `DEBIT_NOTE total ${doc.grandTotal} exceeds the remaining debitable amount ${creditable} of the source BILL ${sourceDoc.docNumber}`,
+      );
+    }
+    if (
+      !toDecimal(roundRate(sourceDoc.exchangeRate)).equals(
+        toDecimal(roundRate(doc.exchangeRate)),
+      )
+    ) {
+      throw new UnprocessableEntityException(
+        `DEBIT_NOTE exchangeRate ${doc.exchangeRate} must equal the source BILL ${sourceDoc.docNumber} exchangeRate ${sourceDoc.exchangeRate}`,
+      );
+    }
+    const openAfter = subMoney(
+      subMoney(sourceDoc.grandTotal, sourceDoc.paidAmount),
+      nextCredited,
+    );
+    if (toDecimal(openAfter).lt(0)) {
+      throw new ConflictException(
+        `DEBIT_NOTE ${doc.docNumber} cannot be posted: BILL ${sourceDoc.docNumber} has payments allocated (paid ${sourceDoc.paidAmount}, already debited ${sourceDoc.creditedAmount}, grand total ${sourceDoc.grandTotal}), so this debit of ${doc.grandTotal} would make its open balance negative. Unallocate (reverse) the payment first, then post the debit note`,
+      );
+    }
+
+    if (doc.warehouseId) {
+      assertQtyWithinCapacity({
+        requested,
+        capacity: await loadLineQtyByItem(tx, 'purchase', sourceDoc.id),
+        used: await sumPostedChildQtyByItem(tx, 'purchase', {
+          companyId: doc.companyId,
+          sourceId: sourceDoc.id,
+          excludeId: doc.id,
+          docType: 'DEBIT_NOTE',
+          warehouseOnly: true,
+        }),
+        capacityLabel: 'billed',
+        usedLabel: 'returned',
+      });
+    }
+
+    await tx
+      .update(purchaseDocuments)
+      .set({ creditedAmount: nextCredited, updatedAt: new Date() })
+      .where(eq(purchaseDocuments.id, sourceDoc.id));
+  }
+
   async postDocument(
     ctx: RequestContextData,
     id: string,
@@ -1436,7 +1831,7 @@ export class PurchasingService {
         actorUserId: ctx.userId,
         actorRoleIds: ctx.roleIds,
         allowAdminOverride: ctx.roles.includes('ADMIN'),
-        amount: doc.grandTotal,
+        amount: toBaseAmount(doc.grandTotal, doc.exchangeRate),
       });
 
       const postingDate = dto.postingDate ?? doc.docDate;
@@ -1502,6 +1897,8 @@ export class PurchasingService {
         throw new NotFoundException(`Company '${ctx.companyId}' not found`);
       }
 
+      await this.enforceLineageOnPost(tx, ctx, doc, sourceDoc, lines);
+
       if (doc.docType === 'RECEIPT') {
         if (!doc.warehouseId) {
           throw new UnprocessableEntityException(
@@ -1521,7 +1918,11 @@ export class PurchasingService {
         );
 
         const invByAccount = new Map<string, string>();
+        // Negative-stock true-up (R2 M4): inventory value moved beyond the receipt's own cost;
+        // offset to COGS (signed, positive = inventory up = credit COGS).
+        const grnRevalByCogsAccount = new Map<string, string>();
         let totalGrnCost = '0.0000';
+        let totalGrnReval = '0.0000';
 
         for (const line of lines) {
           const lineTaxable = subMoney(line.lineTotal, line.taxAmount);
@@ -1581,6 +1982,28 @@ export class PurchasingService {
               entry.totalCost,
             );
             totalGrnCost = addMoney(totalGrnCost, entry.totalCost);
+
+            const reval = revaluationOf(entry);
+            if (!toDecimal(reval).isZero()) {
+              const cogsAccountId = await this.resolveCompanyAccountId(
+                tx,
+                ctx.companyId,
+                {
+                  preferredAccountId: catAccounts.cogsAccountId,
+                  subTypes: ['COGS'],
+                  fallbackCodes: ['5110'],
+                  label: 'COGS',
+                },
+              );
+              grnRevalByCogsAccount.set(
+                cogsAccountId,
+                addMoney(
+                  grnRevalByCogsAccount.get(cogsAccountId) ?? '0.0000',
+                  reval,
+                ),
+              );
+              totalGrnReval = addMoney(totalGrnReval, reval);
+            }
           }
         }
 
@@ -1606,14 +2029,31 @@ export class PurchasingService {
               credit: '0.0000',
             });
           }
-          jeLines.push({
-            accountId: grniAccountId,
-            description: `GRNI for ${doc.docNumber}`,
-            currencyCode: company.baseCurrencyCode,
-            exchangeRate: '1.000000',
-            debit: '0.0000',
-            credit: totalGrnCost,
-          });
+          const grniCredit = subMoney(totalGrnCost, totalGrnReval);
+          if (toDecimal(grniCredit).gt(0)) {
+            jeLines.push({
+              accountId: grniAccountId,
+              description: `GRNI for ${doc.docNumber}`,
+              currencyCode: company.baseCurrencyCode,
+              exchangeRate: '1.000000',
+              debit: '0.0000',
+              credit: grniCredit,
+            });
+          }
+          for (const [accountId, reval] of grnRevalByCogsAccount.entries()) {
+            const dReval = toDecimal(reval);
+            if (dReval.isZero()) {
+              continue;
+            }
+            jeLines.push({
+              accountId,
+              description: `Negative-stock cost true-up for ${doc.docNumber}`,
+              currencyCode: company.baseCurrencyCode,
+              exchangeRate: '1.000000',
+              debit: dReval.lt(0) ? roundMoney(dReval.abs()) : '0.0000',
+              credit: dReval.gt(0) ? roundMoney(dReval) : '0.0000',
+            });
+          }
 
           const je = await this.postingEngineService.postEntry(tx, {
             companyId: ctx.companyId,
@@ -1674,6 +2114,8 @@ export class PurchasingService {
         }> = [];
         const baseInventoryByAccount = new Map<string, string>();
         const baseVarianceAdjByAccount = new Map<string, string>();
+        // Negative-stock true-up (R2 M4) of a stock-receiving BILL, offset to COGS.
+        const baseRevalByCogsAccount = new Map<string, string>();
         const vatByAccount = new Map<string, string>();
 
         let grniAccountId: string | null = null;
@@ -1752,6 +2194,26 @@ export class PurchasingService {
                   baseInventoryByAccount,
                   inventoryAccountId,
                   entry.totalCost,
+                );
+              }
+              const billReval = revaluationOf(entry);
+              if (!isDebitNote && !toDecimal(billReval).isZero()) {
+                const cogsAccountId = await this.resolveCompanyAccountId(
+                  tx,
+                  ctx.companyId,
+                  {
+                    preferredAccountId: catAccounts.cogsAccountId,
+                    subTypes: ['COGS'],
+                    fallbackCodes: ['5110'],
+                    label: 'COGS',
+                  },
+                );
+                baseRevalByCogsAccount.set(
+                  cogsAccountId,
+                  addMoney(
+                    baseRevalByCogsAccount.get(cogsAccountId) ?? '0.0000',
+                    billReval,
+                  ),
                 );
               }
               if (isDebitNote) {
@@ -1917,6 +2379,20 @@ export class PurchasingService {
           }
         }
 
+        for (const [accountId, reval] of baseRevalByCogsAccount.entries()) {
+          const dReval = toDecimal(reval);
+          if (!dReval.isZero()) {
+            jeLines.push({
+              accountId,
+              description: `Negative-stock cost true-up ${doc.docNumber}`,
+              currencyCode: company.baseCurrencyCode,
+              exchangeRate: '1.000000',
+              debit: dReval.lt(0) ? roundMoney(dReval.abs()) : '0.0000',
+              credit: dReval.gt(0) ? roundMoney(dReval) : '0.0000',
+            });
+          }
+        }
+
         for (const [accountId, amount] of vatByAccount.entries()) {
           if (toDecimal(amount).gt(0)) {
             jeLines.push({
@@ -2026,6 +2502,23 @@ export class PurchasingService {
         );
       }
 
+      const dependents = await listPostedChildren(tx, 'purchase', {
+        companyId: ctx.companyId,
+        sourceId: doc.id,
+        excludeId: doc.id,
+      });
+      assertNoPostedChildren(
+        dependents,
+        `Cannot reverse ${doc.docType} ${doc.docNumber} while dependent documents are still POSTED; reverse them first`,
+      );
+
+      if (dto.postingDate) {
+        assertReversalDateNotBeforeOriginal(
+          dto.postingDate,
+          await this.resolveOriginalPostingDate(tx, ctx, doc),
+        );
+      }
+
       const wf = await this.workflowService.transition(tx, {
         companyId: ctx.companyId,
         branchId: doc.branchId,
@@ -2037,24 +2530,31 @@ export class PurchasingService {
         actorUserId: ctx.userId,
         actorRoleIds: ctx.roleIds,
         allowAdminOverride: ctx.roles.includes('ADMIN'),
-        amount: doc.grandTotal,
+        amount: toBaseAmount(doc.grandTotal, doc.exchangeRate),
         comment: dto.reason,
       });
 
-      let contraEntryId: string | null = null;
-      if (doc.journalEntryId) {
-        const contra = await this.postingEngineService.reverseEntry(tx, {
-          companyId: ctx.companyId,
-          entryId: doc.journalEntryId,
-          actorUserId: ctx.userId,
-          postingDate: dto.postingDate,
-          reason: dto.reason,
-          correlationId: ctx.correlationId,
-          ipAddress: ctx.ipAddress ?? null,
-        });
-        contraEntryId = contra.id;
+      if (doc.docType === 'DEBIT_NOTE' && doc.sourceDocumentId) {
+        // Under the source BILL row lock: give the credited amount back.
+        const bill = await this.lockDocumentForUpdate(
+          tx,
+          ctx.companyId,
+          doc.sourceDocumentId,
+        );
+        const remaining = subMoney(bill.creditedAmount, doc.grandTotal);
+        await tx
+          .update(purchaseDocuments)
+          .set({
+            // clamp: debit notes posted before credited_amount existed were never counted
+            creditedAmount: toDecimal(remaining).lt(0) ? '0.0000' : remaining,
+            updatedAt: new Date(),
+          })
+          .where(eq(purchaseDocuments.id, bill.id));
       }
 
+      // Lock order (docs/architecture/03 section 6): document(s) -> fiscal period -> stock
+      // balances -> STKR counter (all inside reverseVoucher) -> journal counter LAST. The stock
+      // side therefore runs before the journal reversal; a posting flow takes the same order.
       const seqDocType = SEQ_DOC_TYPE_MAP[doc.docType];
       const [existingStock] = await tx
         .select({ id: stockLedgerEntries.id })
@@ -2069,8 +2569,9 @@ export class PurchasingService {
         )
         .limit(1);
 
+      let journalAdjustmentLines: StockValueJournalLine[] = [];
       if (existingStock) {
-        await this.stockLedgerService.reverseVoucher(tx, {
+        const stockReversal = await this.stockLedgerService.reverseVoucher(tx, {
           companyId: ctx.companyId,
           voucherType: seqDocType,
           voucherId: doc.id,
@@ -2080,6 +2581,24 @@ export class PurchasingService {
           correlationId: ctx.correlationId,
           ipAddress: ctx.ipAddress ?? null,
         });
+        journalAdjustmentLines = stockReversal?.journalAdjustmentLines ?? [];
+      }
+
+      let contraEntryId: string | null = null;
+      if (doc.journalEntryId) {
+        const contra = await this.postingEngineService.reverseEntry(tx, {
+          companyId: ctx.companyId,
+          entryId: doc.journalEntryId,
+          actorUserId: ctx.userId,
+          postingDate: dto.postingDate,
+          reason: dto.reason,
+          correlationId: ctx.correlationId,
+          ipAddress: ctx.ipAddress ?? null,
+          ...(journalAdjustmentLines.length > 0
+            ? { extraLines: journalAdjustmentLines }
+            : {}),
+        });
+        contraEntryId = contra.id;
       }
 
       const [reversed] = await tx

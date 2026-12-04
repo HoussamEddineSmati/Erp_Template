@@ -1,5 +1,5 @@
 import type { DocumentAction, DocumentStatus } from '@erp/shared/document-lifecycle';
-import { toDecimal } from '@erp/shared/money';
+import { compareDecimal, roundMoney, subMoney, toDecimal } from '@erp/shared/money';
 import { CORE_PERMISSIONS } from '@erp/shared/permissions';
 import type { ErpDictionary } from './i18n';
 import { toDateOnly } from './format';
@@ -242,6 +242,8 @@ export interface CommercialDocumentRecord {
   taxTotal: string;
   grandTotal: string;
   paidAmount: string;
+  /** Amount settled by credit/debit notes; may be absent on older payloads (treated as 0). */
+  creditedAmount?: string | null;
   notes: string | null;
   customData: Record<string, unknown> | null;
   qrPayload?: string | null;
@@ -249,6 +251,90 @@ export interface CommercialDocumentRecord {
   postedAt?: string | null;
   createdAt: string;
   lines?: DocumentLineRecord[];
+}
+
+/** Exchange rate required by the API for documents in the company base currency. */
+export const BASE_CURRENCY_RATE = '1.000000';
+
+/** Case-insensitive currency comparison; false when either side is unknown/blank. */
+export function isBaseCurrency(currency: string | null | undefined, baseCurrency: string | null | undefined): boolean {
+  const c = (currency ?? '').trim().toUpperCase();
+  const b = (baseCurrency ?? '').trim().toUpperCase();
+  return c !== '' && b !== '' && c === b;
+}
+
+/**
+ * Open balance of an invoice/bill = grandTotal - paidAmount - creditedAmount (exact decimals,
+ * missing creditedAmount = 0), never below zero.
+ */
+export function documentOpenBalance(
+  doc: Pick<CommercialDocumentRecord, 'grandTotal' | 'paidAmount'> & { creditedAmount?: string | null },
+): string {
+  const credited = doc.creditedAmount && doc.creditedAmount.trim() !== '' ? doc.creditedAmount : '0';
+  const rem = subMoney(subMoney(doc.grandTotal, doc.paidAmount), credited);
+  return compareDecimal(rem, '0') > 0 ? rem : roundMoney('0');
+}
+
+/** True when the optional creditedAmount is present and non-zero. */
+export function hasCreditedAmount(doc: { creditedAmount?: string | null }): boolean {
+  const v = doc.creditedAmount;
+  if (v === undefined || v === null || v.trim() === '') {
+    return false;
+  }
+  try {
+    return !toDecimal(v).isZero();
+  } catch {
+    return false;
+  }
+}
+
+/** Credit / debit notes must use the currency of their source invoice / bill. */
+export function isNoteDocType(docType: string): boolean {
+  return docType === 'CREDIT_NOTE' || docType === 'DEBIT_NOTE';
+}
+
+/**
+ * Currency + rate patch applied when a source is chosen on a credit/debit note: the note takes the
+ * source currency (rate fixed at 1 in base currency, otherwise the source rate).
+ */
+export function sourceCurrencyPatch(
+  docType: string,
+  source: { currencyCode?: string | null; exchangeRate?: string | null } | undefined,
+  baseCurrency: string | null | undefined,
+): { currencyCode: string; exchangeRate: string } | null {
+  const currency = (source?.currencyCode ?? '').trim().toUpperCase();
+  if (!isNoteDocType(docType) || currency === '') {
+    return null;
+  }
+  const inBase = isBaseCurrency(currency, baseCurrency);
+  const sourceRate = (source?.exchangeRate ?? '').trim();
+  return {
+    currencyCode: currency,
+    exchangeRate: inBase || sourceRate === '' ? BASE_CURRENCY_RATE : sourceRate,
+  };
+}
+
+/** Invoice lines must come from the source delivery, bill lines from the source receipt. */
+export function itemsRestrictedToSource(docType: string, sourceDocType: string | null | undefined): boolean {
+  return (
+    (docType === 'INVOICE' && sourceDocType === 'DELIVERY') ||
+    (docType === 'BILL' && sourceDocType === 'RECEIPT')
+  );
+}
+
+/** Lines (1-based positions) whose item is not on the source document lines. */
+export function linesOutsideSource(
+  lines: ReadonlyArray<Pick<EditableDocumentLine, 'itemId'>>,
+  sourceLines: ReadonlyArray<Pick<DocumentLineRecord, 'itemId'>>,
+): number[] {
+  const allowed = new Set(sourceLines.map((l) => l.itemId));
+  const out: number[] = [];
+  lines.forEach((line, index) => {
+    if (line.itemId !== '' && !allowed.has(line.itemId)) {
+      out.push(index + 1);
+    }
+  });
+  return out;
 }
 
 export interface PagedResult<T> {
@@ -300,6 +386,11 @@ export function buildDocumentPayload(
     mode: 'create' | 'update';
     /** Set when the doc type needs a source document (credit / debit notes). */
     sourceRequired?: boolean;
+    /**
+     * Company base currency. When known and the document currency (blank = base) equals it, the
+     * exchange rate is always sent as 1.000000 (the API rejects any other rate with 422).
+     */
+    baseCurrency?: string;
   },
 ): DocumentPayloadResult {
   if (state.partnerId === '') {
@@ -330,6 +421,10 @@ export function buildDocumentPayload(
   const isUpdate = options.mode === 'update';
   const notes = state.notes.trim();
   const supplierInvoiceNo = state.supplierInvoiceNo.trim();
+  const baseLocked = isBaseCurrency(
+    state.currencyCode.trim() === '' ? options.baseCurrency : state.currencyCode,
+    options.baseCurrency,
+  );
 
   const payload: Record<string, unknown> = {
     ...(!isUpdate && options.docType ? { docType: options.docType } : {}),
@@ -341,7 +436,11 @@ export function buildDocumentPayload(
     ...(state.currencyCode.trim() !== ''
       ? { currencyCode: state.currencyCode.trim().toUpperCase() }
       : {}),
-    ...(state.exchangeRate.trim() !== '' ? { exchangeRate: state.exchangeRate.trim() } : {}),
+    ...(baseLocked
+      ? { exchangeRate: BASE_CURRENCY_RATE }
+      : state.exchangeRate.trim() !== ''
+        ? { exchangeRate: state.exchangeRate.trim() }
+        : {}),
     customData: state.customData,
     lines,
   };

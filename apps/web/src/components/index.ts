@@ -39,7 +39,10 @@ export {
 
 export {
   CustomFieldsSection,
+  finalizeCustomDecimalInput,
+  isValidCustomDecimalString,
   normalizeCustomFieldType,
+  sanitizeCustomDecimalInput,
   resolveCustomFieldOptions,
   type CustomFieldDefinitionItem,
   type CustomFieldsSectionProps,

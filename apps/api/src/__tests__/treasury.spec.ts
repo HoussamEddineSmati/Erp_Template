@@ -547,6 +547,8 @@ function createTreasuryHarness(opts?: {
       status: 'POSTED',
       grandTotal: '1150.0000',
       paidAmount: '0.0000',
+      creditedAmount: '0.0000',
+      exchangeRate: '1.000000',
       createdByUserId: adminUserId,
       updatedAt: new Date(),
       ...overrides,
@@ -568,6 +570,8 @@ function createTreasuryHarness(opts?: {
       status: 'POSTED',
       grandTotal: '1150.0000',
       paidAmount: '0.0000',
+      creditedAmount: '0.0000',
+      exchangeRate: '1.000000',
       createdByUserId: adminUserId,
       updatedAt: new Date(),
       ...overrides,
@@ -636,6 +640,8 @@ function createTreasuryHarness(opts?: {
                   status: match.status,
                   grand_total: match.grandTotal,
                   paid_amount: match.paidAmount,
+                  credited_amount: match.creditedAmount ?? '0.0000',
+                  exchange_rate: match.exchangeRate ?? '1.000000',
                   created_by_user_id: match.createdByUserId,
                 },
               ]
@@ -661,6 +667,8 @@ function createTreasuryHarness(opts?: {
                   status: match.status,
                   grand_total: match.grandTotal,
                   paid_amount: match.paidAmount,
+                  credited_amount: match.creditedAmount ?? '0.0000',
+                  exchange_rate: match.exchangeRate ?? '1.000000',
                   created_by_user_id: match.createdByUserId,
                 },
               ]
@@ -887,6 +895,7 @@ function createTreasuryHarness(opts?: {
 
   const sequenceService = {
     ensureSequence: vi.fn(async () => undefined),
+    ensureSequenceForDate: vi.fn(async () => undefined),
     nextValue: vi.fn(
       async (
         _tx: unknown,
@@ -1538,14 +1547,24 @@ describe('M4.3 TreasuryModule (F21)', () => {
     expect(pLines.some((l) => l.accountId === h.ids.accApId && l.debit === '300.0000')).toBe(true);
   });
 
-  it('6. Multi-currency USD payment on SAR BANK-RYD resolves omitted rate and uses decimal.js for explicit rate', async () => {
+  it('6. Multi-currency USD payment on a USD bank account resolves omitted rate and uses decimal.js for explicit rate', async () => {
     const h = createTreasuryHarness();
+    // R2 m5: the payment currency must equal the bank/cash account currency, so the multi-currency
+    // flow now runs against a USD-denominated account (the SAR BANK-RYD account rejects USD).
+    const usdBank = await h.treasuryService.createBankCashAccount(h.ctxs.adminCtx, {
+      code: 'BANK-USD',
+      nameEn: 'USD Bank',
+      nameAr: 'بنك دولار',
+      accountType: 'BANK',
+      glAccountId: h.ids.accBankId,
+      currencyCode: 'USD',
+    });
 
     // Omitted exchangeRate -> resolves via AccountingConfigService (3.750000)
     const usdAuto = await h.treasuryService.createPayment(h.ctxs.financeCtx, {
       paymentType: 'RECEIPT',
       partnerId: h.ids.custId,
-      bankCashAccountId: h.ids.bankRydId, // SAR bank account
+      bankCashAccountId: usdBank.id,
       paymentDate: '2026-03-18',
       paymentMethod: 'BANK_TRANSFER',
       currencyCode: 'USD',
@@ -1575,7 +1594,7 @@ describe('M4.3 TreasuryModule (F21)', () => {
       {
         paymentType: 'RECEIPT',
         partnerId: h.ids.custId,
-        bankCashAccountId: h.ids.bankRydId,
+        bankCashAccountId: usdBank.id,
         paymentDate: '2026-03-18',
         paymentMethod: 'BANK_TRANSFER',
         currencyCode: 'USD',
@@ -2290,5 +2309,373 @@ describe('M4.3 TreasuryModule (F21)', () => {
       parsedOneStr,
     );
     expect(listOnOne.items.some((a) => a.code === 'BANK-INACT')).toBe(true);
+  });
+});
+
+describe('TreasuryService hardening (Tier 5 / R2 ledger core)', () => {
+  const baseReceipt = (h: ReturnType<typeof createTreasuryHarness>) => ({
+    paymentType: 'RECEIPT' as const,
+    partnerId: h.ids.custId,
+    bankCashAccountId: h.ids.bankRydId,
+    paymentDate: '2026-03-18',
+    paymentMethod: 'BANK_TRANSFER' as const,
+    amount: '50000.0000',
+    customData: {},
+    allocations: [],
+  });
+
+  async function createUsdBank(h: ReturnType<typeof createTreasuryHarness>) {
+    return h.treasuryService.createBankCashAccount(h.ctxs.adminCtx, {
+      code: 'BANK-USD',
+      nameEn: 'USD Bank',
+      nameAr: 'بنك دولار',
+      accountType: 'BANK',
+      glAccountId: h.ids.accBankId,
+      currencyCode: 'USD',
+    });
+  }
+
+  async function settle(
+    h: ReturnType<typeof createTreasuryHarness>,
+    dto: Parameters<ReturnType<typeof createTreasuryHarness>['treasuryService']['createPayment']>[1],
+  ) {
+    const created = await h.treasuryService.createPayment(h.ctxs.adminCtx, dto);
+    await h.treasuryService.submitPayment(h.ctxs.adminCtx, created.id, {});
+    return h.treasuryService.postPayment(h.ctxs.adminCtx, created.id, {});
+  }
+
+  it('B1: a base-currency payment can only carry exchangeRate 1.000000 (create and PATCH); the approval threshold cannot be dodged', async () => {
+    const h = createTreasuryHarness();
+
+    // 50,000 SAR with rate 0.1 used to yield baseAmount 5,000 (< 10,000 approval threshold)
+    await expect(
+      h.treasuryService.createPayment(h.ctxs.adminCtx, {
+        ...baseReceipt(h),
+        exchangeRate: '0.100000',
+      }),
+    ).rejects.toThrow(UnprocessableEntityException);
+    await expect(
+      h.treasuryService.createPayment(h.ctxs.adminCtx, {
+        ...baseReceipt(h),
+        currencyCode: 'SAR',
+        exchangeRate: '50.000000',
+      }),
+    ).rejects.toThrow(/exchangeRate 1\.000000/);
+    expect(h.state.payments).toHaveLength(0);
+
+    // explicit 1 / 1.000000 is accepted and the base amount equals the amount
+    for (const rate of ['1', '1.000000']) {
+      const ok = await h.treasuryService.createPayment(h.ctxs.adminCtx, {
+        ...baseReceipt(h),
+        exchangeRate: rate,
+      });
+      expect(ok.exchangeRate).toBe('1.000000');
+      expect(ok.baseAmount).toBe('50000.0000');
+    }
+
+    // a 50k payment is therefore routed to approval like any other
+    const draft = h.state.payments[0]!;
+    const submitted = await h.treasuryService.submitPayment(
+      h.ctxs.adminCtx,
+      draft.id as string,
+      {},
+    );
+    expect(submitted.status).toBe('PENDING_APPROVAL');
+
+    // PATCH cannot re-introduce a forged rate on a base-currency draft
+    const fresh = await h.treasuryService.createPayment(h.ctxs.adminCtx, {
+      ...baseReceipt(h),
+      amount: '100.0000',
+    });
+    await expect(
+      h.treasuryService.updatePayment(h.ctxs.adminCtx, fresh.id, {
+        exchangeRate: '0.010000',
+      }),
+    ).rejects.toThrow(UnprocessableEntityException);
+    const patched = await h.treasuryService.updatePayment(h.ctxs.adminCtx, fresh.id, {
+      amount: '60000.0000',
+    });
+    expect(patched.baseAmount).toBe('60000.0000');
+  });
+
+  it('m5: payment currency must equal the bank/cash account currency (create, PATCH, and when omitted it defaults to the account currency)', async () => {
+    const h = createTreasuryHarness();
+    const usdBank = await createUsdBank(h);
+
+    await expect(
+      h.treasuryService.createPayment(h.ctxs.adminCtx, {
+        ...baseReceipt(h),
+        amount: '100.0000',
+        currencyCode: 'USD', // SAR bank
+      }),
+    ).rejects.toThrow(/must equal the currency of bank\/cash account 'BANK-RYD'/);
+    await expect(
+      h.treasuryService.createPayment(h.ctxs.adminCtx, {
+        ...baseReceipt(h),
+        amount: '100.0000',
+        bankCashAccountId: usdBank.id,
+        currencyCode: 'SAR', // USD bank
+      }),
+    ).rejects.toThrow(UnprocessableEntityException);
+
+    const defaulted = await h.treasuryService.createPayment(h.ctxs.adminCtx, {
+      ...baseReceipt(h),
+      amount: '100.0000',
+      bankCashAccountId: usdBank.id,
+    });
+    expect(defaulted.currencyCode).toBe('USD');
+    expect(defaulted.exchangeRate).toBe('3.750000');
+
+    await expect(
+      h.treasuryService.updatePayment(h.ctxs.adminCtx, defaulted.id, {
+        bankCashAccountId: h.ids.bankRydId,
+      }),
+    ).rejects.toThrow(UnprocessableEntityException);
+
+    // post-time guard (legacy draft whose currency no longer matches its account)
+    const legacy = await h.treasuryService.createPayment(h.ctxs.adminCtx, {
+      ...baseReceipt(h),
+      amount: '100.0000',
+    });
+    h.state.payments.find((p) => p.id === legacy.id)!.currencyCode = 'USD';
+    await h.treasuryService.submitPayment(h.ctxs.adminCtx, legacy.id, {});
+    await expect(
+      h.treasuryService.postPayment(h.ctxs.adminCtx, legacy.id, {}),
+    ).rejects.toThrow(/must equal the currency/);
+  });
+
+  it('m2: payment amounts and base amounts that would overflow numeric(19,4) are rejected with 422', async () => {
+    const h = createTreasuryHarness();
+    const usdBank = await createUsdBank(h);
+    await expect(
+      h.treasuryService.createPayment(h.ctxs.adminCtx, {
+        ...baseReceipt(h),
+        amount: '1000000000000000.0000',
+      }),
+    ).rejects.toThrow(/maximum supported value/);
+    await expect(
+      h.treasuryService.createPayment(h.ctxs.adminCtx, {
+        ...baseReceipt(h),
+        bankCashAccountId: usdBank.id,
+        currencyCode: 'USD',
+        amount: '500000000000000.0000', // x 3.75 > 1e15
+      }),
+    ).rejects.toThrow(/base amount exceeds/);
+    expect(h.state.payments).toHaveLength(0);
+  });
+
+  it('allocation checks use the open balance grandTotal - paidAmount - creditedAmount (create and post)', async () => {
+    const h = createTreasuryHarness();
+    const inv = h.seedSalesInvoice({
+      grandTotal: '1150.0000',
+      paidAmount: '100.0000',
+      creditedAmount: '150.0000',
+    });
+    const alloc = (amount: string) => [
+      { targetType: 'SALES_INVOICE' as const, targetId: inv.id as string, allocatedAmount: amount },
+    ];
+    // open balance = 1150 - 100 - 150 = 900
+    await expect(
+      h.treasuryService.createPayment(h.ctxs.adminCtx, {
+        ...baseReceipt(h),
+        amount: '901.0000',
+        allocations: alloc('901.0000'),
+      }),
+    ).rejects.toThrow(/exceeds open balance 900\.0000/);
+    const ok = await h.treasuryService.createPayment(h.ctxs.adminCtx, {
+      ...baseReceipt(h),
+      amount: '900.0000',
+      allocations: alloc('900.0000'),
+    });
+
+    // a credit note posted after the draft shrinks the open balance: post-time guard catches it
+    // (the harness restores row snapshots after a rejected transaction, so re-read the live row)
+    const liveInv = () => h.state.salesDocs.find((d) => d.id === inv.id)!;
+    liveInv().creditedAmount = '200.0000';
+    await h.treasuryService.submitPayment(h.ctxs.adminCtx, ok.id, {});
+    await expect(
+      h.treasuryService.postPayment(h.ctxs.adminCtx, ok.id, {}),
+    ).rejects.toThrow(/exceeds open balance 850\.0000/);
+    expect(liveInv().paidAmount).toBe('100.0000');
+  });
+
+  it('M9: a USD receipt settling a USD 3.75 invoice at 3.80 relieves AR at 3.75 and books the realized FX gain', async () => {
+    const h = createTreasuryHarness();
+    const usdBank = await createUsdBank(h);
+    const inv = h.seedSalesInvoice({
+      currencyCode: 'USD',
+      exchangeRate: '3.750000',
+      grandTotal: '1000.0000',
+    });
+    const posted = await settle(h, {
+      ...baseReceipt(h),
+      bankCashAccountId: usdBank.id,
+      currencyCode: 'USD',
+      exchangeRate: '3.800000',
+      amount: '1000.0000',
+      allocations: [
+        { targetType: 'SALES_INVOICE', targetId: inv.id as string, allocatedAmount: '1000.0000' },
+      ],
+    });
+    const lines = h.state.jeLines.filter((l) => l.journalEntryId === posted.journalEntryId);
+    const ar = lines.filter((l) => l.accountId === h.ids.accArId);
+    expect(ar).toHaveLength(1);
+    expect(ar[0]).toMatchObject({ exchangeRate: '3.750000', credit: '1000.0000', baseCredit: '3750.0000' });
+    const bank = lines.find((l) => l.accountId === h.ids.accBankId)!;
+    expect(bank).toMatchObject({ exchangeRate: '3.800000', baseDebit: '3800.0000' });
+    const fx = lines.find((l) => l.accountId === 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa4210')!;
+    expect(fx).toMatchObject({ baseCredit: '50.0000', baseDebit: '0.0000' });
+    expect(fx.description).toMatch(/Realized FX gain\/loss/);
+    // Dr bank 3800 = Cr AR 3750 + Cr FX gain 50
+    const totalDebit = lines.reduce((a, l) => a + Number(l.baseDebit), 0);
+    const totalCredit = lines.reduce((a, l) => a + Number(l.baseCredit), 0);
+    expect(totalDebit).toBeCloseTo(totalCredit, 4);
+    // the invoice AR (Dr 3750 at 3.75) plus this credit nets to exactly zero
+    expect(3750 - Number(ar[0]!.baseCredit)).toBe(0);
+    expect(inv.paidAmount).toBe('1000.0000');
+  });
+
+  it('M9: a USD receipt at a lower rate (3.70 vs 3.75) books a realized FX loss', async () => {
+    const h = createTreasuryHarness();
+    const usdBank = await createUsdBank(h);
+    const inv = h.seedSalesInvoice({
+      currencyCode: 'USD',
+      exchangeRate: '3.750000',
+      grandTotal: '1000.0000',
+    });
+    const posted = await settle(h, {
+      ...baseReceipt(h),
+      bankCashAccountId: usdBank.id,
+      currencyCode: 'USD',
+      exchangeRate: '3.700000',
+      amount: '1000.0000',
+      allocations: [
+        { targetType: 'SALES_INVOICE', targetId: inv.id as string, allocatedAmount: '1000.0000' },
+      ],
+    });
+    const lines = h.state.jeLines.filter((l) => l.journalEntryId === posted.journalEntryId);
+    const fx = lines.find((l) => l.accountId === 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa5220')!;
+    expect(fx).toMatchObject({ baseDebit: '50.0000', baseCredit: '0.0000' });
+    expect(lines.find((l) => l.accountId === h.ids.accArId)).toMatchObject({
+      baseCredit: '3750.0000',
+    });
+  });
+
+  it('M9: supplier-bill payments mirror it (AP relieved at the bill rate; paying at 3.70 vs 3.75 is a gain)', async () => {
+    const h = createTreasuryHarness();
+    const usdBank = await createUsdBank(h);
+    const bill = h.seedSupplierBill({
+      currencyCode: 'USD',
+      exchangeRate: '3.750000',
+      grandTotal: '1000.0000',
+    });
+    const posted = await settle(h, {
+      ...baseReceipt(h),
+      paymentType: 'PAYMENT',
+      partnerId: h.ids.suppId,
+      bankCashAccountId: usdBank.id,
+      currencyCode: 'USD',
+      exchangeRate: '3.700000',
+      amount: '1000.0000',
+      allocations: [
+        { targetType: 'SUPPLIER_BILL', targetId: bill.id as string, allocatedAmount: '1000.0000' },
+      ],
+    });
+    const lines = h.state.jeLines.filter((l) => l.journalEntryId === posted.journalEntryId);
+    expect(lines.find((l) => l.accountId === h.ids.accApId)).toMatchObject({
+      baseDebit: '3750.0000',
+      exchangeRate: '3.750000',
+    });
+    expect(lines.find((l) => l.accountId === h.ids.accBankId)).toMatchObject({
+      baseCredit: '3700.0000',
+    });
+    expect(
+      lines.find((l) => l.accountId === 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa4210'),
+    ).toMatchObject({ baseCredit: '50.0000' });
+  });
+
+  it('M9: allocations to invoices booked at different rates plus an on-account remainder each settle at their own rate', async () => {
+    const h = createTreasuryHarness();
+    const usdBank = await createUsdBank(h);
+    const invA = h.seedSalesInvoice({ currencyCode: 'USD', exchangeRate: '3.750000', grandTotal: '400.0000' });
+    const invB = h.seedSalesInvoice({ currencyCode: 'USD', exchangeRate: '3.800000', grandTotal: '300.0000' });
+    const posted = await settle(h, {
+      ...baseReceipt(h),
+      bankCashAccountId: usdBank.id,
+      currencyCode: 'USD',
+      exchangeRate: '3.800000',
+      amount: '800.0000',
+      allocations: [
+        { targetType: 'SALES_INVOICE', targetId: invA.id as string, allocatedAmount: '400.0000' },
+        { targetType: 'SALES_INVOICE', targetId: invB.id as string, allocatedAmount: '300.0000' },
+      ],
+    });
+    const lines = h.state.jeLines.filter((l) => l.journalEntryId === posted.journalEntryId);
+    const arLines = lines.filter((l) => l.accountId === h.ids.accArId);
+    // 400 @ 3.75 = 1500 ; (300 + 100 on-account) @ 3.80 = 1520 (same rate => merged)
+    const byRate = Object.fromEntries(arLines.map((l) => [l.exchangeRate as string, l.baseCredit]));
+    expect(byRate).toEqual({ '3.750000': '1500.0000', '3.800000': '1520.0000' });
+    // bank 800 @ 3.80 = 3040 ; AR total 3020 ; gain 20
+    expect(lines.find((l) => l.accountId === 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaa4210')).toMatchObject({
+      baseCredit: '20.0000',
+    });
+  });
+
+  it('M9: a base-currency settlement keeps the plain two-line entry (no FX line)', async () => {
+    const h = createTreasuryHarness();
+    const inv = h.seedSalesInvoice({ grandTotal: '1150.0000' });
+    const posted = await settle(h, {
+      ...baseReceipt(h),
+      amount: '1150.0000',
+      allocations: [
+        { targetType: 'SALES_INVOICE', targetId: inv.id as string, allocatedAmount: '1150.0000' },
+      ],
+    });
+    const lines = h.state.jeLines.filter((l) => l.journalEntryId === posted.journalEntryId);
+    expect(lines).toHaveLength(2);
+  });
+
+  it('M9: reversing the payment mirrors the FX line (contra at original rates)', async () => {
+    const h = createTreasuryHarness();
+    const usdBank = await createUsdBank(h);
+    const inv = h.seedSalesInvoice({ currencyCode: 'USD', exchangeRate: '3.750000', grandTotal: '1000.0000' });
+    const posted = await settle(h, {
+      ...baseReceipt(h),
+      bankCashAccountId: usdBank.id,
+      currencyCode: 'USD',
+      exchangeRate: '3.800000',
+      amount: '1000.0000',
+      allocations: [
+        { targetType: 'SALES_INVOICE', targetId: inv.id as string, allocatedAmount: '1000.0000' },
+      ],
+    });
+    await h.treasuryService.reversePayment(h.ctxs.adminCtx, posted.id, {});
+    const net = h.state.jeLines.reduce((a, l) => a + Number(l.baseDebit) - Number(l.baseCredit), 0);
+    expect(net).toBeCloseTo(0, 4);
+    expect(inv.paidAmount).toBe('0.0000');
+  });
+
+  it('DTO: allocation arrays and customData are bounded', () => {
+    const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+    const many = Array.from({ length: 201 }, (_, i) => ({
+      targetType: 'SALES_INVOICE',
+      targetId: uuid(i + 1),
+      allocatedAmount: '0.0100',
+    }));
+    const base = {
+      paymentType: 'RECEIPT',
+      partnerId: uuid(9001),
+      bankCashAccountId: uuid(9002),
+      paymentDate: '2026-03-18',
+      amount: '10000.0000',
+    };
+    expect(createPaymentEntryBodySchema.safeParse({ ...base, allocations: many }).success).toBe(false);
+    expect(
+      createPaymentEntryBodySchema.safeParse({ ...base, allocations: many.slice(0, 5) }).success,
+    ).toBe(true);
+    const bigCustom = Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`k${i}`, i]));
+    expect(createPaymentEntryBodySchema.safeParse({ ...base, customData: bigCustom }).success).toBe(false);
+    expect(updatePaymentEntrySchema.safeParse({ customData: bigCustom }).success).toBe(false);
+    expect(updatePaymentEntrySchema.safeParse({ allocations: many }).success).toBe(false);
   });
 });

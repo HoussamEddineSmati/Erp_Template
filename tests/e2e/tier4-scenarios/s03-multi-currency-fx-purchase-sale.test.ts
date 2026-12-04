@@ -59,7 +59,7 @@ describe('Tier 4 Scenario S03: Multi-Currency FX Purchase & Sale (USD/SAR) with 
     it('stores 6dp USD->SAR exchange rate, posts USD Bill & Sales Invoice, and reconciles realized FX settlement', async () => {
       const client = new ErpApiClient();
       assertStatus(
-        await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );

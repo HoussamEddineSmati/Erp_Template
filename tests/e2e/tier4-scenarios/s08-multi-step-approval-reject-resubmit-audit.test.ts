@@ -81,7 +81,7 @@ describe('Tier 4 Scenario S08: Multi-Step Approval Threshold, Rejection, Resubmi
     it('routes high-value Payment Entry (>= 10,000) through FINANCE_MANAGER reject -> resubmit -> approve -> post while below-threshold bypasses approval', async () => {
       const adminClient = new ErpApiClient();
       assertStatus(
-        await adminClient.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+        await adminClient.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'Admin login',
       );
@@ -124,7 +124,7 @@ describe('Tier 4 Scenario S08: Multi-Step Approval Threshold, Rejection, Resubmi
       // Unauthorized JED user cannot approve FINANCE_MANAGER step
       const jedClient = new ErpApiClient();
       assertStatus(
-        await jedClient.login('jeddah@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
+        await jedClient.loginCached('jeddah@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'jeddah@erp.local login',
       );
@@ -136,7 +136,7 @@ describe('Tier 4 Scenario S08: Multi-Step Approval Threshold, Rejection, Resubmi
       // Finance Manager rejects with comment -> returns to DRAFT
       const finClient = new ErpApiClient();
       assertStatus(
-        await finClient.login('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
+        await finClient.loginCached('finance@erp.local', SEEDED_ADMIN_CREDENTIALS.password),
         [200, 201],
         'finance@erp.local login',
       );

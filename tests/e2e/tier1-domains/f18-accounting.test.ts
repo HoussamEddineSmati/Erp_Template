@@ -69,7 +69,7 @@ function extractList<T>(res: ApiResponse<unknown>): T[] {
 
 async function loginAdmin(): Promise<ErpApiClient> {
   const client = new ErpApiClient();
-  const res = await client.login(
+  const res = await client.loginCached(
     SEEDED_ADMIN_CREDENTIALS.email,
     SEEDED_ADMIN_CREDENTIALS.password,
   );
@@ -116,11 +116,37 @@ describe.skipIf(!shouldRunLiveApi())(
         throw new Error('Seeded VAT accounts 2130/1140 not found');
       }
 
+      // (company, from, to, effectiveDate) is unique (409 on duplicate), so pick a
+      // far-future date that is not yet used for this pair. Far-future keeps the
+      // rate from influencing "latest rate <= date" lookups of other tests.
+      const fxListRes = await client.get(
+        '/accounting/exchange-rates?fromCurrency=EUR&toCurrency=SAR',
+      );
+      assertStatus(fxListRes, 200, 'GET /accounting/exchange-rates (EUR/SAR)');
+      const usedFxDates = new Set(
+        extractList<{ effectiveDate?: string }>(fxListRes).map((r) =>
+          String(r.effectiveDate ?? '').slice(0, 10),
+        ),
+      );
+      let fxEffectiveDate = '';
+      for (let attempt = 0; attempt < 200 && !fxEffectiveDate; attempt += 1) {
+        const year = 2200 + Math.floor(Math.random() * 700);
+        const month = String(1 + Math.floor(Math.random() * 12)).padStart(2, '0');
+        const day = String(1 + Math.floor(Math.random() * 28)).padStart(2, '0');
+        const candidate = `${year}-${month}-${day}`;
+        if (!usedFxDates.has(candidate)) {
+          fxEffectiveDate = candidate;
+        }
+      }
+      if (!fxEffectiveDate) {
+        throw new Error('Could not find an unused EUR/SAR exchange rate effective date');
+      }
+
       const fxRes = await client.post('/accounting/exchange-rates', {
         fromCurrency: 'EUR',
         toCurrency: 'SAR',
         rate: '4.125000',
-        effectiveDate: '2026-11-15',
+        effectiveDate: fxEffectiveDate,
       });
       assertStatus(fxRes, [200, 201], 'POST /accounting/exchange-rates');
       const fx = unwrapData<{ rate: string }>(fxRes);

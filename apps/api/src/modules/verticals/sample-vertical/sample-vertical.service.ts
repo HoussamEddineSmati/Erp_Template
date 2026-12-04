@@ -50,7 +50,10 @@ import {
   type PostJournalLineInput,
   PostingEngineService,
 } from '../../domains/accounting/posting-engine.service';
-import { StockLedgerService } from '../../domains/inventory/stock-ledger.service';
+import {
+  StockLedgerService,
+  type StockValueJournalLine,
+} from '../../domains/inventory/stock-ledger.service';
 import { WarehousesService } from '../../domains/inventory/warehouses.service';
 import { MasterDataService } from '../../domains/master-data/master-data.service';
 import type {
@@ -1237,20 +1240,8 @@ export class SampleVerticalService implements OnModuleInit {
         reversalDate,
       );
 
-      let contraJournalEntryId: string | null = null;
-      if (job.journalEntryId) {
-        const contra = await this.postingEngineService.reverseEntry(tx, {
-          companyId: ctx.companyId,
-          entryId: job.journalEntryId,
-          actorUserId: ctx.userId,
-          postingDate: reversalDate,
-          reason: dto.reason,
-          correlationId: ctx.correlationId,
-          ipAddress: ctx.ipAddress ?? null,
-        });
-        contraJournalEntryId = contra.id;
-      }
-
+      // Lock order (docs/architecture/03 section 6): job -> fiscal period -> stock balances ->
+      // STKR counter (inside reverseVoucher) -> journal counter LAST, same as the posting flow.
       const [existingStock] = await tx
         .select({ id: stockLedgerEntries.id })
         .from(stockLedgerEntries)
@@ -1264,16 +1255,11 @@ export class SampleVerticalService implements OnModuleInit {
         )
         .limit(1);
 
+      let journalAdjustmentLines: StockValueJournalLine[] = [];
       if (existingStock) {
-        await this.sequenceService.ensureSequence(tx, {
-          companyId: ctx.companyId,
-          branchId: job.branchId,
-          docType: 'JOB',
-          fiscalYear: Number(reversalDate.slice(0, 4)),
-          prefix: 'JOB',
-          padding: 5,
-        });
-        await this.stockLedgerService.reverseVoucher(tx, {
+        // The reversal voucher number comes from the dedicated STKR series, provisioned by
+        // reverseVoucher itself (it no longer consumes the JOB series).
+        const stockReversal = await this.stockLedgerService.reverseVoucher(tx, {
           companyId: ctx.companyId,
           voucherType: 'JOB',
           voucherId: job.id,
@@ -1283,6 +1269,24 @@ export class SampleVerticalService implements OnModuleInit {
           correlationId: ctx.correlationId,
           ipAddress: ctx.ipAddress ?? null,
         });
+        journalAdjustmentLines = stockReversal?.journalAdjustmentLines ?? [];
+      }
+
+      let contraJournalEntryId: string | null = null;
+      if (job.journalEntryId) {
+        const contra = await this.postingEngineService.reverseEntry(tx, {
+          companyId: ctx.companyId,
+          entryId: job.journalEntryId,
+          actorUserId: ctx.userId,
+          postingDate: reversalDate,
+          reason: dto.reason,
+          correlationId: ctx.correlationId,
+          ipAddress: ctx.ipAddress ?? null,
+          ...(journalAdjustmentLines.length > 0
+            ? { extraLines: journalAdjustmentLines }
+            : {}),
+        });
+        contraJournalEntryId = contra.id;
       }
 
       const [reversed] = await tx

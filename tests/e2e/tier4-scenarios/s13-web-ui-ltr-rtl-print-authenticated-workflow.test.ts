@@ -74,7 +74,7 @@ describe('Tier 4 Scenario S13: End-to-End Web UI (/en LTR + /ar RTL + Print QR) 
       it('creates real Sales Invoice in API, verifies root redirect, /en/login (LTR), /ar/login (RTL), and ERP feature route health without Google CDNs', async () => {
         const client = new ErpApiClient();
         assertStatus(
-          await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
+          await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password),
           [200, 201],
           'Admin login for S13',
         );

@@ -10,7 +10,7 @@
    - **All Quantities, UoM Factors, FX Rates & Tax Rates:** `NUMERIC(19, 6)`.
 3. **Bilingual EN/AR Data Model:** Master records, CoA accounts, tax rates, currencies, roles, custom field labels, and notifications store explicit `name_en` / `name_ar` (or `label_en` / `label_ar`, `title_en` / `title_ar`) columns.
 4. **60/40 `custom_data JSONB` Extensibility:** Extensible entities (`partners`, `items`, `sales_documents`, `purchase_documents`, `payment_entries`, `journal_entries`) expose `custom_data JSONB NOT NULL DEFAULT '{}'::jsonb` validated at runtime against `custom_field_definitions`.
-5. **Immutable Append-Only Ledgers:** `journal_entries`, `journal_entry_lines`, `stock_ledger_entries`, and `audit_logs` are append-only systems of record backed by DB `CHECK` constraints and `ON DELETE RESTRICT` foreign keys.
+5. **Immutable Append-Only Ledgers:** `journal_entries`, `journal_entry_lines`, `stock_ledger_entries`, and `audit_logs` are append-only systems of record. Three layers enforce it: (a) DB `CHECK` constraints, (b) `ON DELETE RESTRICT` foreign keys (including `journal_entry_lines.journal_entry_id`) plus the partial unique indexes `uq_journal_entries_reversal_of` / `uq_stock_ledger_reversal_of_entry` (one contra per original), and (c) **BEFORE UPDATE/DELETE/TRUNCATE triggers installed by `packages/database/src/harden.sql`** (`pnpm --filter @erp/database db:harden`). `db:push` does **not** create triggers, so `db:harden` must be run after every `db:push` (it is idempotent; `db:seed` does not depend on it). The only UPDATE the triggers permit is `journal_entries` POSTED -> REVERSED with `reversed_by_entry_id` pointing at the contra entry (`reversal_of_entry_id = id`); every other column must stay unchanged.
 
 ---
 
@@ -113,7 +113,7 @@ erDiagram
 | `document_sequences` | `id uuid` | `company_id`, `branch_id`, `doc_type varchar(64)`, `fiscal_year int`, `prefix varchar(32)`, `next_number int`, `padding int` | `uq_doc_sequences_key (company_id, branch_id, doc_type, fiscal_year)`, `chk_doc_sequences_positive (next_number >= 1 AND padding >= 1)` (**`FOR UPDATE` lock target**) |
 | `workflow_definitions` | `id uuid` | `company_id`, `doc_type varchar(64)`, `name_en/ar`, **`min_amount numeric(19,4)`**, `is_active boolean` | `idx_workflow_defs_lookup (company_id, doc_type, is_active)` |
 | `workflow_steps` | `id uuid` | `workflow_definition_id uuid` FK (cascade), `step_order int`, `role_id uuid` FK->`roles.id`, `action_label_en/ar varchar(160)`, `require_comment boolean` | `uq_workflow_steps_order (workflow_definition_id, step_order)` |
-| `audit_logs` | `id uuid` | `company_id`, `branch_id`, `actor_user_id`, `entity_type varchar(64)`, `entity_id uuid`, `action varchar(64)`, `before_data jsonb`, `after_data jsonb`, `correlation_id`, `ip_address`, `created_at timestamptz` | `idx_audit_logs_entity`, `idx_audit_logs_created` (**Append-only**) |
+| `audit_logs` | `id uuid` | `company_id`, `branch_id`, `actor_user_id`, `entity_type varchar(64)`, `entity_id uuid`, `action varchar(64)`, `before_data jsonb`, `after_data jsonb`, `correlation_id`, `ip_address`, `created_at timestamptz` | `idx_audit_logs_entity`, `idx_audit_logs_created` (**Append-only**: trigger `trg_audit_logs_append_only`) |
 | `custom_field_definitions` | `id uuid` | `company_id`, `entity_type varchar(64)`, `field_key varchar(64)`, `field_type custom_field_type`, `label_en/ar`, `is_required boolean`, `validation_rules jsonb`, `sort_order int`, `is_active boolean` | `uq_custom_fields_key (company_id, entity_type, field_key)` |
 | `attachments` | `id uuid` | `company_id`, `branch_id`, `entity_type`, `entity_id`, `file_name`, `mime_type`, `size_bytes int`, `storage_driver storage_driver`, `storage_key text`, `uploaded_by_user_id uuid` | `idx_attachments_entity (company_id, entity_type, entity_id)` |
 | `notifications` | `id uuid` | `company_id`, `user_id uuid` FK (cascade), `title_en/ar`, `body_en/ar text`, `entity_type`, `entity_id`, `is_read boolean`, `read_at timestamptz` | `idx_notifications_user_unread (user_id, is_read, created_at)` |
@@ -140,8 +140,8 @@ erDiagram
 | `exchange_rates` | `id uuid` | `company_id`, `from_currency varchar(3)`, `to_currency varchar(3)`, **`rate numeric(19,6)`**, `effective_date date` | `uq_exchange_rates_date`, `chk_exchange_rates_positive (rate > 0)` |
 | `accounts` | `id uuid` | `company_id`, `code varchar(32)`, `name_en/ar`, `account_type`, `sub_type`, `parent_id` (self-FK), `is_group`, `requires_partner`, `normal_balance`, `currency_code`, `is_system`, `is_active` | `uq_accounts_company_code (company_id, code)`, `idx_accounts_parent` |
 | `tax_rates` | `id uuid` | `company_id`, `code varchar(32)`, `name_en/ar`, **`rate numeric(19,6)`**, `output_account_id uuid`, `input_account_id uuid`, `is_default`, `is_active` | `uq_tax_rates_company_code`, `chk_tax_rates_non_negative (rate >= 0)` |
-| `journal_entries` | `id uuid` | `company_id`, `branch_id`, `fiscal_period_id`, `entry_number`, `posting_date date`, `source_module`, `source_doc_type`, `source_doc_id uuid`, `source_doc_number`, `status journal_status`, `reversed_by_entry_id`, `reversal_of_entry_id`, **`total_debit numeric(19,4)`**, **`total_credit numeric(19,4)`**, `custom_data jsonb`, `posted_by_user_id`, `posted_at` | `uq_journal_entries_company_no`, `idx_journal_entries_posting_date`, `idx_journal_entries_source`, `chk_journal_entries_balanced (total_debit = total_credit AND total_debit >= 0)` (**Append-only**) |
-| `journal_entry_lines` | `id uuid` | `journal_entry_id` FK (cascade), `line_no int`, `account_id`, `partner_id` FK->`partners.id`, `cost_center_code`, `currency_code`, **`exchange_rate numeric(19,6)`**, **`debit numeric(19,4)`**, **`credit numeric(19,4)`**, **`base_debit numeric(19,4)`**, **`base_credit numeric(19,4)`** | `uq_journal_lines_entry_line`, `idx_journal_lines_account`, `idx_journal_lines_partner`, `chk_journal_lines_doc_amounts`, `chk_journal_lines_base_amounts` (**Append-only**) |
+| `journal_entries` | `id uuid` | `company_id`, `branch_id`, `fiscal_period_id`, `entry_number`, `posting_date date`, `source_module`, `source_doc_type`, `source_doc_id uuid`, `source_doc_number`, `status journal_status`, `reversed_by_entry_id`, `reversal_of_entry_id`, **`total_debit numeric(19,4)`**, **`total_credit numeric(19,4)`**, `custom_data jsonb`, `posted_by_user_id`, `posted_at` | `uq_journal_entries_company_no`, `idx_journal_entries_posting_date`, `uq_journal_entries_reversal_of` (partial unique on `reversal_of_entry_id` WHERE NOT NULL), `idx_journal_entries_source`, `chk_journal_entries_balanced (total_debit = total_credit AND total_debit >= 0)` (**Append-only**: trigger `trg_journal_entries_guard`) |
+| `journal_entry_lines` | `id uuid` | `journal_entry_id` FK->`journal_entries.id` (**restrict**), `line_no int`, `account_id`, `partner_id` FK->`partners.id`, `cost_center_code`, `currency_code`, **`exchange_rate numeric(19,6)`**, **`debit numeric(19,4)`**, **`credit numeric(19,4)`**, **`base_debit numeric(19,4)`**, **`base_credit numeric(19,4)`** | `uq_journal_lines_entry_line`, `idx_journal_lines_account`, `idx_journal_lines_partner`, `chk_journal_lines_doc_amounts`, `chk_journal_lines_base_amounts` (**Append-only**: trigger `trg_journal_entry_lines_append_only`) |
 
 ---
 
@@ -185,7 +185,7 @@ erDiagram
 |---|---|---|---|
 | `warehouses` | `id uuid` | `company_id`, `branch_id`, `code varchar(32)`, `name_en/ar`, `is_default boolean`, `is_active boolean` | `uq_warehouses_company_code`, `idx_warehouses_branch` |
 | `stock_balances` | `id uuid` | `company_id`, `warehouse_id`, `item_id`, **`qty_on_hand numeric(19,6)`**, **`avg_unit_cost numeric(19,4)`**, **`total_value numeric(19,4)`**, `updated_at timestamptz` | `uq_stock_balances_wh_item (company_id, warehouse_id, item_id)` (**`FOR UPDATE` lock target**) |
-| `stock_ledger_entries` | `id uuid` | `company_id`, `branch_id`, `warehouse_id`, `item_id`, `voucher_type`, `voucher_id uuid`, `voucher_number`, `posting_date date`, **`qty_delta numeric(19,6)`**, **`unit_cost numeric(19,4)`**, **`total_cost numeric(19,4)`**, **`balance_qty numeric(19,6)`**, **`balance_value numeric(19,4)`**, `is_reversal boolean`, `reversal_of_entry_id` (self-FK), `created_by_user_id` | `idx_stock_ledger_wh_item_date`, `idx_stock_ledger_voucher` (**Append-only**) |
+| `stock_ledger_entries` | `id uuid` | `company_id`, `branch_id`, `warehouse_id`, `item_id`, `voucher_type`, `voucher_id uuid`, `voucher_number`, `posting_date date`, **`qty_delta numeric(19,6)`**, **`unit_cost numeric(19,4)`**, **`total_cost numeric(19,4)`**, **`balance_qty numeric(19,6)`**, **`balance_value numeric(19,4)`**, `is_reversal boolean`, `reversal_of_entry_id` (self-FK), `created_by_user_id` | `idx_stock_ledger_wh_item_date`, `idx_stock_ledger_voucher`, `uq_stock_ledger_reversal_of_entry` (partial unique on `reversal_of_entry_id` WHERE NOT NULL) (**Append-only**: trigger `trg_stock_ledger_entries_append_only`) |
 
 ---
 
@@ -224,7 +224,8 @@ erDiagram
    - `sales_document_lines` & `purchase_document_lines`: `qty > 0 AND base_qty > 0 AND unit_price >= 0`
    - `payment_allocations`: `allocated_amount > 0`
    - `exchange_rates` & `uom_conversions`: strictly `> 0`
-3. **Foreign Key Deletion Policy:** All financial, master, and ledger FKs use `ON DELETE RESTRICT` so referenced accounts, partners, items, branches, and posted vouchers cannot be orphaned or destroyed.
+3. **Foreign Key Deletion Policy:** Tenant, master-data, account, partner, item, branch and ledger FKs (including `journal_entry_lines.journal_entry_id`, `journal_entries.reversed_by_entry_id` / `reversal_of_entry_id`, `stock_ledger_entries.reversal_of_entry_id`, and the `journal_entry_id` link on sales/purchase documents and payments) use `ON DELETE RESTRICT`, so referenced accounts, partners, items, branches and posted vouchers cannot be orphaned or destroyed. Pure child/detail rows of a *mutable* parent still `CASCADE` from it (document lines, payment allocations, workflow steps, role-permission links, price-list items, fiscal periods of a fiscal year, notifications): they carry no ledger weight.
+4. **Ledger Triggers (`harden.sql`):** `erp_forbid_ledger_mutation()` rejects UPDATE/DELETE/TRUNCATE on `journal_entry_lines`, `stock_ledger_entries` and `audit_logs`; `erp_guard_journal_entries()` rejects DELETE/TRUNCATE on `journal_entries` and every UPDATE except the reversal transition described above. A DBA repairing data must `ALTER TABLE ... DISABLE TRIGGER` in a change-controlled transaction and re-enable it afterwards (there is deliberately no application-level bypass).
 
 ---
 
@@ -239,6 +240,11 @@ erDiagram
   ```bash
   pnpm db:push
   # or: pnpm db:migrate
+  ```
+- **Install Ledger Triggers (after every `db:push` / `db:migrate`):**
+  ```bash
+  pnpm --filter @erp/database db:harden
+  # applies packages/database/src/harden.sql (CREATE OR REPLACE FUNCTION + DROP/CREATE TRIGGER; idempotent)
   ```
 - **Idempotent Seed (`src/seed.ts`):**
   ```bash

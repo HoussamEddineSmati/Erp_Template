@@ -8,6 +8,7 @@ import {
   nonNegativeMoneySchema,
   positiveDecimalSchema,
   uuidSchema,
+  MAX_DOCUMENT_LINES,
 } from './common.dto';
 
 export const accountTypeSchema = z.enum([
@@ -68,7 +69,7 @@ export const createJournalEntrySchema = z.object({
   sourceDocNumber: z.string().trim().max(64).optional(),
   memo: z.string().trim().max(1000).optional(),
   customData: customDataSchema,
-  lines: z.array(journalLineInputSchema).min(2),
+  lines: z.array(journalLineInputSchema).min(2).max(MAX_DOCUMENT_LINES),
 });
 
 export const createTaxRateSchema = z.object({

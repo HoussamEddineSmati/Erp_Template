@@ -95,19 +95,21 @@ describe('IamService & JwtAuthGuard (F8)', () => {
     const executedSqlStrings: string[] = [];
     let selectStage = 0;
     const mockDb = {
+      // login reserves the attempt with one atomic UPDATE ... RETURNING (no user SELECT any more)
+      update: vi.fn(() => ({
+        set: vi.fn(() => ({
+          where: vi.fn(() => ({
+            returning: vi.fn(async () => [
+              { ...userRow, failedLoginCount: 1, lockedUntil: null },
+            ]),
+          })),
+        })),
+      })),
       select: vi.fn(() => {
         const callIdx = selectStage++;
         return {
           from: vi.fn((_tbl: unknown) => {
             if (callIdx === 0) {
-              // login user lookup
-              return {
-                where: vi.fn(() => ({
-                  limit: vi.fn(async () => [userRow]),
-                })),
-              };
-            }
-            if (callIdx === 1) {
               // loadUserAuthz userRoles join
               return {
                 innerJoin: vi.fn(() => ({
@@ -122,7 +124,7 @@ describe('IamService & JwtAuthGuard (F8)', () => {
                 })),
               };
             }
-            if (callIdx === 2) {
+            if (callIdx === 1) {
               // loadUserAuthz permissions join
               return {
                 innerJoin: vi.fn(() => ({
@@ -145,6 +147,10 @@ describe('IamService & JwtAuthGuard (F8)', () => {
           execute: vi.fn(async (sqlQuery: unknown) => {
             const { text, params } = extractSqlTextAndParams(sqlQuery);
             executedSqlStrings.push(text);
+            if (/is_active, locked_until/.test(text)) {
+              // login success path: row-locked re-check of the account state
+              return { rows: [{ is_active: true, locked_until: null }] };
+            }
             const incomingHash = params[0] as string;
             const match = storedTokens.find((t) => t.tokenHash === incomingHash);
             if (!match) {

@@ -146,3 +146,13 @@ export const SEEDED_ADMIN_CREDENTIALS = {
   email: process.env.E2E_ADMIN_EMAIL ?? 'admin@erp.local',
   password: process.env.E2E_ADMIN_PASSWORD ?? 'ErpAdmin@2026',
 } as const;
+
+/**
+ * Seeded users whose sessions global-setup shares with workers for incidental setup logins
+ * (`ErpApiClient.loginCached`). All seeded users share the seeded admin password.
+ */
+export const SEEDED_SESSION_USERS = [
+  { email: SEEDED_ADMIN_CREDENTIALS.email, password: SEEDED_ADMIN_CREDENTIALS.password },
+  { email: 'finance@erp.local', password: SEEDED_ADMIN_CREDENTIALS.password },
+  { email: 'jeddah@erp.local', password: SEEDED_ADMIN_CREDENTIALS.password },
+] as const;

@@ -8,7 +8,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('rejects validation when a required custom field is missing from custom_data', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const fieldKey = runTag('reqf').toLowerCase().replace(/[^a-z0-9_]/g, '_');
       const createRes = await client.post('/custom-fields', {
@@ -36,7 +36,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects type mismatch (non-numeric string for number/decimal field or bad date)', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const fieldKey = runTag('numf').toLowerCase().replace(/[^a-z0-9_]/g, '_');
       const createRes = await client.post('/custom-fields', {
@@ -64,7 +64,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects out-of-enum value for select custom field', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const fieldKey = runTag('self').toLowerCase().replace(/[^a-z0-9_]/g, '_');
       const createRes = await client.post('/custom-fields', {
@@ -93,7 +93,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('rejects duplicate (companyId, entityType, fieldKey) definition with 409 or 400', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const fieldKey = runTag('dupf').toLowerCase().replace(/[^a-z0-9_]/g, '_');
       const payload = {
@@ -118,7 +118,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('isolates custom field definitions across tenant companies', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
       const originalCompanyId = client.getContext().companyId;
 
       const fieldKey = runTag('isof').toLowerCase().replace(/[^a-z0-9_]/g, '_');

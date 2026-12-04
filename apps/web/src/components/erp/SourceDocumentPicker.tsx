@@ -23,7 +23,8 @@ export interface SourceDocumentPickerProps {
   partnerId: string;
   value: string;
   disabled?: boolean;
-  onChange: (sourceDocumentId: string) => void;
+  /** Receives the chosen id and (when listed) the full source record, e.g. for currency defaults. */
+  onChange: (sourceDocumentId: string, source?: CommercialDocumentRecord) => void;
 }
 
 const MAX_SOURCE_TYPES = 3;
@@ -78,7 +79,7 @@ export function SourceDocumentPicker({
         required={required}
         aria-required={required || undefined}
         aria-describedby="doc-source-hint"
-        onChange={(e) => onChange(e.target.value)}
+        onChange={(e) => onChange(e.target.value, candidates.find((c) => c.id === e.target.value))}
         className={inputClass}
       >
         <option value="">{loading ? dict.common.loading : dict.pages.none}</option>

@@ -10,3 +10,8 @@ allowBuilds:
 
 minimumReleaseAgeExclude:
   - lucide-react@1.84.0
+
+# Patched PostCSS for Next's bundled copy (next pins postcss@8.4.31, which is affected by
+# the XSS-in-stringify advisory GHSA-qx2v-qp2m-jg93).
+overrides:
+  'next>postcss': '^8.5.34'

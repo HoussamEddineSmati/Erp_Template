@@ -8,7 +8,7 @@ describe.skipIf(!shouldRunLiveApi())(
   () => {
     it('creates a workflow definition with ordered approval steps and min_amount threshold', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const rolesRes = await client.get('/iam/roles');
       assertStatus(rolesRes, 200, 'Fetch roles for workflow step');
@@ -35,7 +35,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('transitions document DRAFT -> PENDING_APPROVAL on SUBMIT', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const docId = crypto.randomUUID();
       const res = await client.post('/workflows/transition', {
@@ -52,7 +52,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('transitions PENDING_APPROVAL -> APPROVED when authorized role executes APPROVE', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const roles = unwrapData<Array<{ id: string; code: string }>>(await client.get('/iam/roles'));
       const adminRole = roles.find((r) => r.code === 'ADMIN');
@@ -84,7 +84,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('transitions PENDING_APPROVAL -> DRAFT on REJECT with review comment', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const docId = crypto.randomUUID();
       const res = await client.post('/workflows/transition', {
@@ -102,7 +102,7 @@ describe.skipIf(!shouldRunLiveApi())(
 
     it('transitions APPROVED -> POSTED -> REVERSED cleanly', async () => {
       const client = new ErpApiClient();
-      await client.login(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
+      await client.loginCached(SEEDED_ADMIN_CREDENTIALS.email, SEEDED_ADMIN_CREDENTIALS.password);
 
       const docId = crypto.randomUUID();
       const postRes = await client.post('/workflows/transition', {
